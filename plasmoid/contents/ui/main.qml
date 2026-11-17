@@ -1,7 +1,7 @@
 /*
- * Polestar Hub — KDE Plasma 6  v1.7
- * - Image au-dessus du contenu scrollable (plus derrière)
- * - KPackageStructure corrigé dans metadata.json
+ * Polestar Hub — KDE Plasma 6  v2.0
+ * - Compatible daemon v2.0 (pypolestar 1.x + gRPC)
+ * - Affiche le type de charge AC/DC et les données gRPC enrichies
  */
 
 import QtQuick 2.15
@@ -97,8 +97,8 @@ PlasmoidItem {
         }
 
         Rectangle {
-            visible: !loading && carData && carData.status === "ok"
-                     && carData.battery && carData.battery.level_pct !== null
+            visible: Boolean(!loading && carData && carData.status === "ok"
+                     && carData.battery && carData.battery.level_pct !== null)
             anchors { bottom: parent.bottom; right: parent.right; bottomMargin: -1; rightMargin: -2 }
             width: lbl.implicitWidth + 5
             height: Kirigami.Units.gridUnit * 0.72
@@ -342,7 +342,7 @@ PlasmoidItem {
                                 InfoRow { label: "🛣️  Autonomie";    value: fmtKm(carData && carData.battery ? carData.battery.range_km : null) }
                                 InfoRow { label: "📡  Plein à 100%"; value: fmtKm(carData && carData.battery ? carData.battery.estimated_full_range_km : null) }
                                 InfoRow {
-                                    visible: carData && carData.battery && carData.battery.charge_limit_pct !== null
+                                    visible: Boolean(carData && carData.battery && carData.battery.charge_limit_pct !== null)
                                     label: "🎯  Limite charge"; value: (carData && carData.battery) ? carData.battery.charge_limit_pct + "%" : "--"
                                 }
                                 InfoRow {
@@ -357,17 +357,22 @@ PlasmoidItem {
                                     }
                                 }
                                 InfoRow {
-                                    visible: carData && carData.battery
+                                    visible: Boolean(carData && carData.battery
                                              && carData.battery.charging_power_w !== null
-                                             && carData.battery.charging_power_w !== undefined
+                                             && carData.battery.charging_power_w !== undefined)
                                     label: "⚡  Puissance charge"
-                                    value: (carData && carData.battery && carData.battery.charging_power_w)
-                                           ? (carData.battery.charging_power_w / 1000).toFixed(1) + " kW" : "--"
+                                    value: {
+                                        if (!carData || !carData.battery || !carData.battery.charging_power_w) return "--"
+                                        var kw = (carData.battery.charging_power_w / 1000).toFixed(1) + " kW"
+                                        var t = carData.battery.charging_type
+                                        if (t && t !== "Unspecified") return kw + " (" + t + ")"
+                                        return kw
+                                    }
                                 }
                                 InfoRow {
-                                    visible: carData && carData.battery
+                                    visible: Boolean(carData && carData.battery
                                              && carData.battery.avg_consumption_kwh100 !== null
-                                             && carData.battery.avg_consumption_kwh100 !== undefined
+                                             && carData.battery.avg_consumption_kwh100 !== undefined)
                                     label: "📊  Conso. moy."
                                     value: carData && carData.battery && carData.battery.avg_consumption_kwh100 !== null
                                            ? carData.battery.avg_consumption_kwh100 + " kWh/100" : "--"
@@ -378,7 +383,7 @@ PlasmoidItem {
 
                     // ── Sécurité & Confort ────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok" && carData.safety
+                        visible: Boolean(!loading && carData && carData.status === "ok" && carData.safety)
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -440,9 +445,9 @@ PlasmoidItem {
                                            ? Number(carData.odometer.km).toLocaleString(Qt.locale("fr-CA"), "f", 0) + " km" : "--"
                                 }
                                 InfoRow {
-                                    visible: carData && carData.odometer
+                                    visible: Boolean(carData && carData.odometer
                                              && carData.odometer.trip_auto_km !== null
-                                             && carData.odometer.trip_auto_km !== undefined
+                                             && carData.odometer.trip_auto_km !== undefined)
                                     label: "🔄  Trip auto"
                                     value: (carData && carData.odometer && carData.odometer.trip_auto_km !== null)
                                            ? carData.odometer.trip_auto_km + " km" : "--"
@@ -524,7 +529,7 @@ PlasmoidItem {
 
                     // Footer
                     PlasmaComponents.Label {
-                        visible: carData && carData.car
+                        visible: Boolean(carData && carData.car)
                         Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
                         text: {
                             if (!carData || !carData.car) return ""

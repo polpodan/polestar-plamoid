@@ -54,7 +54,7 @@ fi
 # Installer/mettre à jour les dépendances dans le venv
 echo -e "  Installation de pypolestar et httpx dans le venv…"
 "$VENV_PYTHON" -m pip install --quiet --upgrade pip
-"$VENV_PYTHON" -m pip install --quiet "pypolestar>=0.7.0" httpx
+"$VENV_PYTHON" -m pip install --quiet "pypolestar>=1.0.0" httpx
 
 # Vérification
 if "$VENV_PYTHON" -c "import pypolestar, httpx" 2>/dev/null; then

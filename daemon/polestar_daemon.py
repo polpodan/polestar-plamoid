@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Polestar KDE Plasmoid Daemon v1.4
-- Support pypolestar 0.7.0+ (Models based)
-- Auto-détection VIN robuste via get_available_vins()
+Polestar KDE Plasmoid Daemon v2.0
+- Compatible pypolestar 1.x (API moderne — pas de monkey-patching)
+- Données riches via gRPC (puissance, ampères, SOC cible, type de charge)
 - Serveur HTTP local sur port 47268 (GET /data, POST /config)
 """
 
@@ -15,61 +15,6 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
-
-# ─── Monkey-Patching pypolestar (Correctif API Mai 2026) ─────────────────────
-try:
-    import pypolestar.graphql
-    import pypolestar.models
-    from gql import gql
-
-    # 1. Correction de la requête GraphQL (suppression de chargingStatus obsolète)
-    pypolestar.graphql.QUERY_TELEMATICS_V2 = gql(
-        """
-        query CarTelematicsV2($vins: [String!]!) {
-            carTelematicsV2(vins: $vins) {
-                health {
-                    vin
-                    brakeFluidLevelWarning
-                    daysToService
-                    distanceToServiceKm
-                    engineCoolantLevelWarning
-                    oilLevelWarning
-                    serviceWarning
-                    timestamp { seconds nanos }
-                }
-                battery {
-                    vin
-                    batteryChargeLevelPercentage
-                    estimatedChargingTimeToFullMinutes
-                    estimatedDistanceToEmptyKm
-                    timestamp { seconds nanos }
-                }
-                odometer {
-                    vin
-                    odometerMeters
-                    timestamp { seconds nanos }
-                }
-            }
-        }
-        """
-    )
-
-    # 2. Correction du modèle (gestion sécurisée du champ manquant)
-    _original_battery_from_dict = pypolestar.models.CarBatteryData.from_dict
-
-    @classmethod
-    def _patched_battery_from_dict(cls, data):
-        if "chargingStatus" not in data:
-            # On injecte une valeur par défaut pour éviter le plantage
-            data["chargingStatus"] = "CHARGING_STATUS_UNSPECIFIED"
-        return _original_battery_from_dict(data)
-
-    pypolestar.models.CarBatteryData.from_dict = _patched_battery_from_dict
-    logging.getLogger("polestar-daemon").info("✅ Patch pypolestar appliqué avec succès.")
-except ImportError:
-    pass
-except Exception as e:
-    logging.getLogger("polestar-daemon").warning(f"⚠️ Échec du patch pypolestar: {e}")
 
 # ─── Chemins ──────────────────────────────────────────────────────────────────
 CONFIG_FILE = Path.home() / ".config"  / "polestar-plasmoid" / "config.json"
@@ -100,15 +45,59 @@ def write_status(status: str, error: str = ""):
     DATA_FILE.write_text(json.dumps(payload, indent=2))
 
 
-def write_data(car_info, telematics, username):
-    battery  = telematics.battery
-    odometer = telematics.odometer
-    health   = telematics.health
+def _safe_str(val) -> str | None:
+    """Convertit une valeur enum ou None en chaîne lisible."""
+    if val is None:
+        return None
+    s = str(val)
+    # Les enums pypolestar 1.x retournent directement la valeur lisible
+    return s
 
-    def safe_str(val):
-        if val is None: return None
-        s = str(val)
-        return s.split('.')[-1] if '.' in s else s
+
+def write_data(car_info, telematics, grpc_battery, grpc_target_soc, username: str):
+    battery  = telematics.battery   if telematics else None
+    odometer = telematics.odometer  if telematics else None
+    health   = telematics.health    if telematics else None
+
+    # ── Fusion GraphQL + gRPC pour la batterie ──────────────────────────────
+    # gRPC est plus riche (puissance, ampères, connexion) ; on l'utilise en priorité
+    if grpc_battery is not None:
+        level_pct              = grpc_battery.battery_charge_level_percentage
+        range_km               = grpc_battery.estimated_distance_to_empty_km
+        charging_status        = _safe_str(grpc_battery.charging_status)
+        charger_connected      = _safe_str(grpc_battery.charger_connection_status)
+        charging_power_w       = grpc_battery.charging_power_watts
+        charging_current_a     = grpc_battery.charging_current_amps
+        time_to_full_min       = grpc_battery.estimated_charging_time_to_full_minutes
+        avg_consumption        = grpc_battery.average_energy_consumption_kwh_per_100km
+        charging_type          = _safe_str(grpc_battery.charging_type)
+        battery_updated        = grpc_battery.timestamp.isoformat() if grpc_battery.timestamp else None
+    elif battery is not None:
+        level_pct              = battery.battery_charge_level_percentage
+        range_km               = battery.estimated_distance_to_empty_km
+        charging_status        = _safe_str(battery.charging_status)
+        charger_connected      = _safe_str(battery.charger_connection_status)
+        charging_power_w       = battery.charging_power_watts
+        charging_current_a     = battery.charging_current_amps
+        time_to_full_min       = battery.estimated_charging_time_to_full_minutes
+        avg_consumption        = battery.average_energy_consumption_kwh_per_100km
+        charging_type          = None
+        battery_updated        = battery.event_updated_timestamp.isoformat() \
+                                 if battery and battery.event_updated_timestamp else None
+    else:
+        level_pct = range_km = charging_status = charger_connected = None
+        charging_power_w = charging_current_a = time_to_full_min = avg_consumption = None
+        charging_type = battery_updated = None
+
+    # Estimation plein à 100% (calcul local)
+    estimated_full_range_km = None
+    if level_pct and range_km and 0 < level_pct <= 100:
+        estimated_full_range_km = round(range_km / level_pct * 100, 1)
+
+    # ── Limite de charge (SOC cible) ─────────────────────────────────────────
+    charge_limit_pct = None
+    if grpc_target_soc is not None:
+        charge_limit_pct = grpc_target_soc.battery_charge_target_level
 
     data = {
         "status": "ok",
@@ -121,69 +110,48 @@ def write_data(car_info, telematics, username):
             "software_version": getattr(car_info, "software_version", None),
         },
         "battery": {
-            "level_pct":              getattr(battery, "battery_charge_level_percentage", None),
-            "range_km":               getattr(battery, "estimated_distance_to_empty_km", None),
-            "charging_status":        safe_str(getattr(battery, "charging_status", None)),
-            "charger_connected":      safe_str(getattr(battery, "charger_connection_status", None)),
-            "charging_power_w":       getattr(battery, "charging_power_watts", None),
-            "charging_current_a":     getattr(battery, "charging_current_amps", None),
-            "time_to_full_min":       getattr(battery, "estimated_charging_time_to_full_minutes", None),
-            "avg_consumption_kwh100": getattr(battery, "average_energy_consumption_kwh_per_100km", None),
-            "estimated_full_range_km": getattr(battery, "estimated_full_charge_range_km", None),
-            "charge_limit_pct":       getattr(battery, "charging_target_percentage", None),
-            "updated": battery.event_updated_timestamp.isoformat()
-                       if battery and getattr(battery, "event_updated_timestamp", None) else None,
+            "level_pct":              level_pct,
+            "range_km":               range_km,
+            "charging_status":        charging_status,
+            "charger_connected":      charger_connected,
+            "charging_power_w":       charging_power_w,
+            "charging_current_a":     charging_current_a,
+            "charging_type":          charging_type,
+            "time_to_full_min":       time_to_full_min,
+            "avg_consumption_kwh100": avg_consumption,
+            "estimated_full_range_km": estimated_full_range_km,
+            "charge_limit_pct":       charge_limit_pct,
+            "updated": battery_updated,
         },
         "odometer": {
-            "km":            round(odometer.odometer_meters / 1000, 1)
-                             if odometer and getattr(odometer, "odometer_meters", None) else None,
+            "km": round(odometer.odometer_meters / 1000, 1)
+                  if odometer and odometer.odometer_meters is not None else None,
             "trip_auto_km":  getattr(odometer, "trip_meter_automatic_km", None),
             "trip_manual_km": getattr(odometer, "trip_meter_manual_km", None),
             "avg_speed_kmh": getattr(odometer, "average_speed_km_per_hour", None),
             "updated": odometer.event_updated_timestamp.isoformat()
-                       if odometer and getattr(odometer, "event_updated_timestamp", None) else None,
+                       if odometer and odometer.event_updated_timestamp else None,
         },
+        # safety non exposé par l'API non-officielle actuelle
+        "safety": None,
         "health": {
-            "service_warning":       safe_str(getattr(health, "service_warning", None)),
-            "days_to_service":       getattr(health, "days_to_service", None),
+            "service_warning":        _safe_str(getattr(health, "service_warning", None)),
+            "days_to_service":        getattr(health, "days_to_service", None),
             "distance_to_service_km": getattr(health, "distance_to_service_km", None),
-            "brake_fluid":           safe_str(getattr(health, "brake_fluid_level_warning", None)),
-            "coolant":               safe_str(getattr(health, "engine_coolant_level_warning", None)),
-            "oil":                   safe_str(getattr(health, "oil_level_warning", None)),
+            "brake_fluid":            _safe_str(getattr(health, "brake_fluid_level_warning", None)),
+            "coolant":                _safe_str(getattr(health, "engine_coolant_level_warning", None)),
+            "oil":                    _safe_str(getattr(health, "oil_level_warning", None)),
             "updated": health.event_updated_timestamp.isoformat()
-                       if health and getattr(health, "event_updated_timestamp", None) else None,
-        },
+                       if health and health.event_updated_timestamp else None,
+        } if health else None,
     }
     DATA_FILE.write_text(json.dumps(data, indent=2, default=str))
     log.info(
         f"✅ Données OK — {data['car']['model']} | "
-        f"Batterie: {data['battery']['level_pct']}% | "
-        f"Autonomie: {data['battery']['range_km']} km"
+        f"Batterie: {level_pct}% | "
+        f"Autonomie: {range_km} km"
+        + (f" | Charge: {charging_power_w/1000:.1f} kW" if charging_power_w else "")
     )
-
-
-# ─── Auto-détection VIN ───────────────────────────────────────────────────────
-def discover_vin(api) -> str | None:
-    """
-    Tente de récupérer le premier VIN disponible via l'API.
-    """
-    try:
-        vins = api.get_available_vins()
-        if vins:
-            log.info(f"VIN détecté via get_available_vins(): {vins[0]}")
-            return vins[0]
-    except Exception as e:
-        log.debug(f"Échec get_available_vins: {e}")
-
-    # Fallback pour compatibilité ascendante/descendante
-    for attr in ("available_vins", "_cars", "cars", "_vehicles", "vehicles"):
-        obj = getattr(api, attr, None)
-        if isinstance(obj, (list, set, dict)) and obj:
-            vin = next(iter(obj.keys() if isinstance(obj, dict) else obj))
-            log.info(f"VIN détecté via api.{attr}: {vin}")
-            return vin
-
-    return None
 
 
 # ─── Serveur HTTP local ───────────────────────────────────────────────────────
@@ -223,7 +191,6 @@ def start_http_server():
                 post_data = self.rfile.read(content_length)
                 try:
                     new_conf = json.loads(post_data)
-                    # Charger l'ancienne config pour ne pas perdre les champs non envoyés
                     current = json.loads(CONFIG_FILE.read_text()) if CONFIG_FILE.exists() else {}
                     current.update({
                         "username": new_conf.get("username", current.get("username")),
@@ -276,9 +243,10 @@ async def fetch_loop():
 
     start_http_server()
     write_status("connecting")
-    log.info("Daemon Polestar démarré.")
+    log.info("Daemon Polestar v2.0 démarré (pypolestar 1.x).")
 
     while True:
+        api = None
         try:
             # Relire la config à chaque cycle
             raw = json.loads(CONFIG_FILE.read_text())
@@ -297,39 +265,55 @@ async def fetch_loop():
             )
             await api.async_init()
 
-            # Auto-détection si VIN absent
+            # Récupérer le VIN si absent
+            available = api.get_available_vins()
+            if not available:
+                write_status("error", "Aucun véhicule trouvé dans le compte.")
+                await asyncio.sleep(REFRESH_INTERVAL)
+                continue
+
             if not vin:
-                vin = discover_vin(api)
-                if vin:
-                    raw["vin"] = vin
-                    CONFIG_FILE.write_text(json.dumps(raw, indent=2))
-                    log.info(f"VIN sauvegardé dans config: {vin}")
-                else:
-                    write_status("error", "VIN introuvable automatiquement.")
-                    await asyncio.sleep(REFRESH_INTERVAL)
-                    continue
+                vin = available[0]
+                raw["vin"] = vin
+                CONFIG_FILE.write_text(json.dumps(raw, indent=2))
+                log.info(f"VIN auto-détecté et sauvegardé: {vin}")
+            elif vin not in available:
+                log.warning(f"VIN {vin} non trouvé. VINs disponibles: {available}. Utilisation du premier.")
+                vin = available[0]
 
             log.info(f"Récupération télémétrie pour VIN {vin}…")
-            await api.update_latest_data(vin=vin, update_telematics=True)
+            await api.update_latest_data(
+                vin=vin,
+                update_telematics=True,
+                update_grpc=True,
+            )
 
-            car_info   = api.get_car_information(vin=vin)
-            telematics = api.get_car_telematics(vin=vin)
-            
+            car_info     = api.get_car_information(vin=vin)
+            telematics   = api.get_car_telematics(vin=vin)
+            grpc_battery = api.get_grpc_battery(vin=vin)
+            grpc_soc     = api.get_grpc_target_soc(vin=vin)
+
             if car_info is None:
                 write_status("error", f"VIN '{vin}' non reconnu.")
                 await asyncio.sleep(REFRESH_INTERVAL)
                 continue
 
-            if telematics is None:
-                write_status("error", f"Pas de télémétrie pour VIN {vin}.")
+            if telematics is None and grpc_battery is None:
+                write_status("error", f"Pas de données pour VIN {vin}.")
                 await asyncio.sleep(REFRESH_INTERVAL)
                 continue
 
-            write_data(car_info, telematics, username)
+            write_data(car_info, telematics, grpc_battery, grpc_soc, username)
 
         except Exception as e:
             log.error(f"Erreur: {e}", exc_info=True)
             write_status("error", str(e))
+        finally:
+            if api is not None:
+                try:
+                    await api.async_logout()
+                except Exception:
+                    pass
 
         log.info(f"Prochain rafraîchissement dans {REFRESH_INTERVAL}s…")
         await asyncio.sleep(REFRESH_INTERVAL)
@@ -339,24 +323,46 @@ async def fetch_loop():
 async def run_once():
     try:
         from pypolestar import PolestarApi
+    except ImportError:
+        write_status("error", "pypolestar non installé dans le venv")
+        return
+
+    try:
         raw = json.loads(CONFIG_FILE.read_text())
         vin = (raw.get("vin") or "").strip() or None
-        api = PolestarApi(username=raw["username"], password=raw["password"],
-                          vins=[vin] if vin else None)
+        username = raw["username"]
+        password = raw["password"]
+
+        api = PolestarApi(username=username, password=password, vins=[vin] if vin else None)
         await api.async_init()
+
+        available = api.get_available_vins()
+        if not available:
+            write_status("error", "Aucun véhicule trouvé.")
+            return
+
         if not vin:
-            vin = discover_vin(api)
-            if vin:
-                raw["vin"] = vin
-                CONFIG_FILE.write_text(json.dumps(raw, indent=2))
-        if vin:
-            await api.update_latest_data(vin=vin, update_telematics=True)
-            write_data(api.get_car_information(vin=vin), api.get_car_telematics(vin=vin), raw["username"])
-        else:
-            write_status("error", "VIN introuvable.")
+            vin = available[0]
+            raw["vin"] = vin
+            CONFIG_FILE.write_text(json.dumps(raw, indent=2))
+
+        await api.update_latest_data(vin=vin, update_telematics=True, update_grpc=True)
+
+        write_data(
+            api.get_car_information(vin=vin),
+            api.get_car_telematics(vin=vin),
+            api.get_grpc_battery(vin=vin),
+            api.get_grpc_target_soc(vin=vin),
+            username,
+        )
     except Exception as e:
         write_status("error", str(e))
         log.error(str(e), exc_info=True)
+    finally:
+        try:
+            await api.async_logout()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
