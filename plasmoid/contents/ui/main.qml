@@ -1,6 +1,6 @@
 /*
- * Polestar Hub — KDE Plasma 6  v2.0
- * - Compatible daemon v2.0 (pypolestar 1.x + gRPC)
+ * Polestar Hub — KDE Plasma 6  v2.2
+ * - Compatible daemon v2.2 (lecture seule)
  * - Affiche le type de charge AC/DC et les données gRPC enrichies
  */
 
@@ -21,7 +21,12 @@ PlasmoidItem {
     property var    carData:   null
     property bool   loading:   true
     property string lastError: ""
+    property string saveError: ""
     property bool   showSettings: false
+
+    // Des données restent affichées même si le dernier essai a échoué
+    readonly property bool hasData: Boolean(carData && carData.battery)
+    readonly property bool refreshing: Boolean(carData && carData.refreshing)
 
     readonly property string apiBase: "http://127.0.0.1:47268"
 
@@ -29,9 +34,11 @@ PlasmoidItem {
     property string editEmail: ""
     property string editPass:  ""
     property string editVin:   ""
+    property string savedVin:  ""
+    property bool   editLocation: false
 
     Timer {
-        interval: 10000; running: true; repeat: true
+        interval: root.refreshing ? 2000 : 10000; running: true; repeat: true
         triggeredOnStart: true
         onTriggered: loadData()
     }
@@ -67,21 +74,37 @@ PlasmoidItem {
         var xhr = new XMLHttpRequest()
         xhr.open("POST", apiBase + "/config")
         xhr.setRequestHeader("Content-Type", "application/json")
+        xhr.setRequestHeader("X-Polestar-Plasmoid", "1")
         xhr.onreadystatechange = function() {
             if (xhr.readyState !== XMLHttpRequest.DONE) return
             if (xhr.status === 200) {
+                editPass = ""
+                saveError = ""
                 showSettings = false
-                loading = true
                 loadData()
             } else {
-                lastError = "Erreur lors de la sauvegarde"
+                saveError = "La sauvegarde a échoué. Le daemon est-il démarré ?"
             }
         }
         var payload = {}
         if (editEmail) payload.username = editEmail
         if (editPass)  payload.password = editPass
-        if (editVin)   payload.vin      = editVin
+        // Un VIN vidé est envoyé aussi : il redemande l'auto-détection
+        if (editVin.trim() !== savedVin) payload.vin = editVin.trim()
+        if (editLocation !== Boolean(carData && carData.show_location)) payload.show_location = editLocation
+        if (Object.keys(payload).length === 0) { showSettings = false; return }
         xhr.send(JSON.stringify(payload))
+    }
+
+    // Demande au daemon d'interroger Polestar maintenant
+    function refreshNow() {
+        var xhr = new XMLHttpRequest()
+        xhr.open("POST", apiBase + "/refresh")
+        xhr.setRequestHeader("X-Polestar-Plasmoid", "1")
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState === XMLHttpRequest.DONE) loadData()
+        }
+        xhr.send()
     }
 
     // ── Icône compacte ────────────────────────────────────────────────────────
@@ -92,13 +115,12 @@ PlasmoidItem {
         Kirigami.Icon {
             anchors.fill: parent; anchors.margins: 2
             source: Qt.resolvedUrl("../icons/polestar.svg"); fallback: "car"
-            opacity: loading ? 0.4 : 1.0
+            opacity: !hasData ? 0.4 : lastError !== "" ? 0.6 : 1.0
             Behavior on opacity { NumberAnimation { duration: 300 } }
         }
 
         Rectangle {
-            visible: Boolean(!loading && carData && carData.status === "ok"
-                     && carData.battery && carData.battery.level_pct !== null)
+            visible: Boolean(hasData && carData.battery.level_pct !== null)
             anchors { bottom: parent.bottom; right: parent.right; bottomMargin: -1; rightMargin: -2 }
             width: lbl.implicitWidth + 5
             height: Kirigami.Units.gridUnit * 0.72
@@ -112,7 +134,7 @@ PlasmoidItem {
         }
 
         PlasmaComponents.BusyIndicator {
-            anchors.centerIn: parent; visible: loading; running: loading
+            anchors.centerIn: parent; visible: loading && !hasData; running: visible
             width: parent.width * 0.7; height: width
         }
 
@@ -149,19 +171,25 @@ PlasmoidItem {
                     PlasmaComponents.ToolTip.visible: hovered
                     onClicked: {
                         if (!showSettings && carData && carData.car) {
-                            editEmail = "" // Laisser vide si inchangé
-                            editPass = ""
-                            editVin = carData.car.vin || ""
+                            savedVin = carData.car.vin || ""
+                        }
+                        if (!showSettings) {
+                            emailField.text = "" // Laisser vide si inchangé
+                            passField.text = ""
+                            vinField.text = savedVin
+                            editLocation = Boolean(carData && carData.show_location)
+                            saveError = ""
                         }
                         showSettings = !showSettings
                     }
                 }
                 PlasmaComponents.ToolButton {
                     visible: !showSettings
+                    enabled: !root.refreshing
                     icon.name: "view-refresh"; display: QQC2.AbstractButton.IconOnly
-                    PlasmaComponents.ToolTip.text: "Rafraîchir"
+                    PlasmaComponents.ToolTip.text: root.refreshing ? "Rafraîchissement…" : "Rafraîchir"
                     PlasmaComponents.ToolTip.visible: hovered
-                    onClicked: { loading = true; loadData() }
+                    onClicked: refreshNow()
                 }
             }
         }
@@ -192,6 +220,7 @@ PlasmoidItem {
                         Layout.fillWidth: true; spacing: 2
                         PlasmaComponents.Label { text: "Email Polestar ID"; opacity: 0.6 }
                         PlasmaComponents.TextField {
+                            id: emailField
                             Layout.fillWidth: true
                             placeholderText: (carData && carData.car && carData.car.username) || "email@exemple.com"
                             onTextChanged: editEmail = text
@@ -202,6 +231,7 @@ PlasmoidItem {
                         Layout.fillWidth: true; spacing: 2
                         PlasmaComponents.Label { text: "Mot de passe"; opacity: 0.6 }
                         PlasmaComponents.TextField {
+                            id: passField
                             Layout.fillWidth: true
                             echoMode: TextInput.Password
                             placeholderText: "••••••••"
@@ -213,11 +243,18 @@ PlasmoidItem {
                         Layout.fillWidth: true; spacing: 2
                         PlasmaComponents.Label { text: "VIN du véhicule"; opacity: 0.6 }
                         PlasmaComponents.TextField {
+                            id: vinField
                             Layout.fillWidth: true
-                            text: editVin
                             placeholderText: "Auto-détection si vide"
                             onTextChanged: editVin = text
                         }
+                    }
+
+                    PlasmaComponents.CheckBox {
+                        Layout.fillWidth: true
+                        text: "Afficher la position de la voiture"
+                        checked: editLocation
+                        onToggled: editLocation = checked
                     }
 
                     PlasmaComponents.Button {
@@ -229,8 +266,8 @@ PlasmoidItem {
 
                     Kirigami.InlineMessage {
                         Layout.fillWidth: true
-                        type: Kirigami.MessageType.Information
-                        text: "Le daemon redémarrera la connexion après sauvegarde."
+                        type: saveError !== "" ? Kirigami.MessageType.Error : Kirigami.MessageType.Information
+                        text: saveError !== "" ? saveError : "La connexion sera refaite dès la sauvegarde."
                         visible: true
                     }
 
@@ -287,7 +324,7 @@ PlasmoidItem {
 
                     // Chargement
                     ColumnLayout {
-                        visible: loading; Layout.fillWidth: true; Layout.alignment: Qt.AlignHCenter
+                        visible: loading && !hasData; Layout.fillWidth: true; Layout.alignment: Qt.AlignHCenter
                         PlasmaComponents.BusyIndicator { Layout.alignment: Qt.AlignHCenter; running: true }
                         PlasmaComponents.Label {
                             Layout.alignment: Qt.AlignHCenter
@@ -297,13 +334,17 @@ PlasmoidItem {
 
                     // Erreur
                     Kirigami.InlineMessage {
-                        visible: !loading && lastError !== ""; Layout.fillWidth: true
-                        type: Kirigami.MessageType.Error; text: lastError; showCloseButton: false
+                        visible: lastError !== ""; Layout.fillWidth: true
+                        type: hasData ? Kirigami.MessageType.Warning : Kirigami.MessageType.Error
+                        text: hasData && carData.last_update
+                              ? lastError + "\nDonnées du " + Qt.formatDateTime(new Date(carData.last_update), "d MMM, hh:mm") + "."
+                              : lastError
+                        showCloseButton: false
                     }
 
                     // ── Batterie ──────────────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok"
+                        visible: hasData
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -336,14 +377,31 @@ PlasmoidItem {
                                       ? carData.battery.level_pct + "%" : "--"
                             }
 
+                            PlasmaComponents.Label {
+                                Layout.alignment: Qt.AlignHCenter
+                                visible: Boolean(hasData && carData.battery.updated)
+                                text: visible ? "Transmis par la voiture " + fmtAge(carData.battery.updated) : ""
+                                opacity: 0.6; font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                            }
+
                             GridLayout {
                                 Layout.fillWidth: true; columns: 2
                                 columnSpacing: Kirigami.Units.largeSpacing; rowSpacing: 4
                                 InfoRow { label: "🛣️  Autonomie";    value: fmtKm(carData && carData.battery ? carData.battery.range_km : null) }
                                 InfoRow { label: "📡  Plein à 100%"; value: fmtKm(carData && carData.battery ? carData.battery.estimated_full_range_km : null) }
                                 InfoRow {
-                                    visible: Boolean(carData && carData.battery && carData.battery.charge_limit_pct !== null)
-                                    label: "🎯  Limite charge"; value: (carData && carData.battery) ? carData.battery.charge_limit_pct + "%" : "--"
+                                    label: "🔌  Borne"
+                                    value: {
+                                        var c = hasData ? carData.battery.charger_connected : null
+                                        return c === "CONNECTED" ? "Branchée" : c === "DISCONNECTED" ? "Débranchée"
+                                             : c === "FAULT" ? "⚠️ Défaut" : "--"
+                                    }
+                                }
+                                InfoRow {
+                                    visible: Boolean(hasData && carData.battery.charge_limit_pct)
+                                    label: "🎯  Limite charge"
+                                    value: hasData ? carData.battery.charge_limit_pct + "%"
+                                           + (carData.battery.amp_limit_a ? " / " + carData.battery.amp_limit_a + " A" : "") : "--"
                                 }
                                 InfoRow {
                                     label: "⏱️  Charge complète"
@@ -351,21 +409,21 @@ PlasmoidItem {
                                         if (!carData || !carData.battery) return "--"
                                         var m = carData.battery.time_to_full_min
                                         if (m === null || m === undefined) return "--"
-                                        if (m === 0) return "Chargé \u2713"
+                                        // 0 veut aussi dire « pas en charge »
+                                        if (m === 0) return (carData.battery.level_pct >= 100 || carData.battery.charging_status === "DONE")
+                                                            ? "Chargé \u2713" : "--"
                                         var h = Math.floor(m / 60)
                                         return h > 0 ? (h + "h " + (m % 60) + "min") : (m + " min")
                                     }
                                 }
                                 InfoRow {
-                                    visible: Boolean(carData && carData.battery
-                                             && carData.battery.charging_power_w !== null
-                                             && carData.battery.charging_power_w !== undefined)
+                                    visible: Boolean(hasData && carData.battery.charging_power_w)
                                     label: "⚡  Puissance charge"
                                     value: {
                                         if (!carData || !carData.battery || !carData.battery.charging_power_w) return "--"
                                         var kw = (carData.battery.charging_power_w / 1000).toFixed(1) + " kW"
                                         var t = carData.battery.charging_type
-                                        if (t && t !== "Unspecified") return kw + " (" + t + ")"
+                                        if (t && t !== "NONE") return kw + " (" + t + ")"
                                         return kw
                                     }
                                 }
@@ -381,46 +439,47 @@ PlasmoidItem {
                         }
                     }
 
-                    // ── Sécurité & Confort ────────────────────────────────────
+                    // ── Extérieur & climat ────────────────────────────────────
                     Kirigami.Card {
-                        visible: Boolean(!loading && carData && carData.status === "ok" && carData.safety)
+                        visible: Boolean(hasData && (carData.exterior || carData.climate))
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
                             RowLayout {
                                 Kirigami.Icon { source: "security-high"; width: Kirigami.Units.iconSizes.small; height: width }
-                                PlasmaComponents.Label { text: "Sécurité & Confort"; font.bold: true; Layout.fillWidth: true }
+                                PlasmaComponents.Label { text: "Voiture"; font.bold: true; Layout.fillWidth: true }
+                                PlasmaComponents.Label {
+                                    text: lockText(); color: lockColor(); font.bold: true
+                                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                                }
                             }
                             GridLayout {
                                 Layout.fillWidth: true; columns: 2
                                 columnSpacing: Kirigami.Units.largeSpacing; rowSpacing: 4
+                                InfoRow { label: "🚪  Portes";   value: openText("door_") }
+                                InfoRow { label: "🪟  Fenêtres"; value: openText("window_") }
+                                InfoRow { label: "🧳  Coffre, capot, port"; value: openText("") }
+                                InfoRow { label: "🌡️  Climatisation"; value: climateText() }
                                 InfoRow {
-                                    label: "🔒  Verrouillage"
-                                    value: {
-                                        if (!carData.safety || carData.safety.is_locked === null) return "--"
-                                        return carData.safety.is_locked ? "Verrouillée" : "Déverrouillée ⚠️"
-                                    }
+                                    visible: Boolean(hasData && carData.outside_temp_c !== null && carData.outside_temp_c !== undefined)
+                                    label: "🌤️  Température extérieure"
+                                    value: hasData ? Number(carData.outside_temp_c).toLocaleString(Qt.locale("fr-CA"), "f", 1) + " °C" : "--"
                                 }
                                 InfoRow {
-                                    label: "🌡️  Climatisation"
-                                    value: {
-                                        if (!carData.safety || carData.safety.climate_active === null) return "--"
-                                        return carData.safety.climate_active ? "En cours ❄️" : "Arrêtée"
-                                    }
+                                    visible: Boolean(hasData && carData.availability)
+                                    label: "📶  Connexion"; value: availabilityText()
                                 }
-                                InfoRow {
-                                    label: "🚪  Portes"
-                                    value: {
-                                        if (!carData.safety || carData.safety.doors_open === null) return "--"
-                                        return carData.safety.doors_open ? "Ouvertes ⚠️" : "Fermées"
-                                    }
-                                }
-                                InfoRow {
-                                    label: "🪟  Fenêtres"
-                                    value: {
-                                        if (!carData.safety || carData.safety.windows_open === null) return "--"
-                                        return carData.safety.windows_open ? "Ouvertes ⚠️" : "Fermées"
-                                    }
+                            }
+                            PlasmaComponents.Button {
+                                Layout.fillWidth: true
+                                visible: Boolean(hasData && carData.show_location && carData.location)
+                                text: visible ? "📍 Voir sur la carte (" + fmtAge(carData.location.updated) + ")" : ""
+                                PlasmaComponents.ToolTip.text: "Ouvre openstreetmap.org avec la position de la voiture"
+                                PlasmaComponents.ToolTip.visible: hovered
+                                onClicked: {
+                                    var p = carData.location
+                                    Qt.openUrlExternally("https://www.openstreetmap.org/?mlat=" + p.lat + "&mlon=" + p.lon
+                                                         + "#map=17/" + p.lat + "/" + p.lon)
                                 }
                             }
                         }
@@ -428,7 +487,7 @@ PlasmoidItem {
 
                     // ── Odomètre ──────────────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok"
+                        visible: hasData
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -448,9 +507,15 @@ PlasmoidItem {
                                     visible: Boolean(carData && carData.odometer
                                              && carData.odometer.trip_auto_km !== null
                                              && carData.odometer.trip_auto_km !== undefined)
-                                    label: "🔄  Trip auto"
+                                    label: "🔄  Trajet auto"
                                     value: (carData && carData.odometer && carData.odometer.trip_auto_km !== null)
-                                           ? carData.odometer.trip_auto_km + " km" : "--"
+                                           ? fmtDist(carData.odometer.trip_auto_km) : "--"
+                                }
+                                InfoRow {
+                                    visible: Boolean(hasData && carData.odometer && carData.odometer.trip_manual_km !== null
+                                             && carData.odometer.trip_manual_km !== undefined)
+                                    label: "📏  Trajet manuel"
+                                    value: visible ? fmtDist(carData.odometer.trip_manual_km) : "--"
                                 }
                             }
                         }
@@ -458,7 +523,7 @@ PlasmoidItem {
 
                     // ── Santé ─────────────────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok"
+                        visible: hasData
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -489,13 +554,42 @@ PlasmoidItem {
                                     label: "💧  Liquide frein"
                                     value: fmtWarning(carData && carData.health ? carData.health.brake_fluid : null)
                                 }
+                                InfoRow {
+                                    label: "🧊  Refroidissement"
+                                    value: fmtWarning(carData && carData.health ? carData.health.coolant : null)
+                                }
+                                InfoRow {
+                                    label: "🧴  Lave-glace"
+                                    value: fmtWarning(carData && carData.health ? carData.health.washer_fluid : null)
+                                }
+                                InfoRow {
+                                    label: "🔋  Batterie 12 V"
+                                    value: fmtWarning(carData && carData.health ? carData.health.battery_12v : null)
+                                }
+                                InfoRow {
+                                    label: "💡  Feux"
+                                    value: {
+                                        if (!carData || !carData.health) return "--"
+                                        var n = (carData.health.failed_lights || []).length
+                                        return n === 0 ? "\u2705 Normal" : "⚠️ " + n + " en panne"
+                                    }
+                                }
+                                InfoRow {
+                                    visible: Boolean(hasData && carData.software)
+                                    label: "💾  Logiciel"
+                                    value: {
+                                        if (!carData || !carData.software) return "--"
+                                        var v = carData.software.installed || "?"
+                                        return carData.software.available ? v + " → " + carData.software.available + " 🔔" : v
+                                    }
+                                }
                             }
                         }
                     }
 
                     // ── Raccourcis ────────────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok"
+                        visible: hasData
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -536,7 +630,6 @@ PlasmoidItem {
                             var p = []
                             if (carData.car.model_year)       p.push(carData.car.model_year)
                             if (carData.car.vin)              p.push("VIN \u2026" + carData.car.vin.slice(-6))
-                            if (carData.car.software_version) p.push("SW " + carData.car.software_version)
                             return p.join("  \u00b7  ")
                         }
                         opacity: 0.4; font.pixelSize: Kirigami.Theme.smallFont.pixelSize
@@ -560,44 +653,89 @@ PlasmoidItem {
         var n = Number(pct) || 0
         return n > 50 ? "#27ae60" : n > 20 ? "#f39c12" : "#e74c3c"
     }
+    function fmtDist(v) { return Number(v).toLocaleString(Qt.locale("fr-CA"), "f", 1) + " km" }
+    // carData est relu toutes les 10 s : l'âge affiché suit
+    function fmtAge(iso) {
+        if (!iso) return "--"
+        var min = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000))
+        if (min < 2)    return "à l'instant"
+        if (min < 60)   return "il y a " + min + " min"
+        if (min < 1440) return "il y a " + Math.floor(min / 60) + " h"
+        return "il y a " + Math.floor(min / 1440) + " j"
+    }
     function chargingStatusText() {
-        if (!carData || !carData.battery) return ""
-        var s = String(carData.battery.charging_status || "")
-        if (s.indexOf("Charging")  >= 0) return "⚡ En charge"
-        if (s.indexOf("Done")      >= 0) return "\u2705 Chargé"
-        if (s.indexOf("Connected") >= 0) return "🔌 Connecté"
-        if (s.indexOf("Scheduled") >= 0) return "⏰ Programmé"
-        if (s.indexOf("Idle")      >= 0) return "💤 Inactif"
-        return s
+        if (!hasData) return ""
+        var s = carData.battery.charging_status
+        var t = { CHARGING: "⚡ En charge", SMART_CHARGING: "⚡ Charge intelligente", SMART_CHARGING_PAUSED: "⏸️ Charge en pause",
+                  DONE: "\u2705 Chargée", SCHEDULED: "⏰ Programmée", IDLE: "💤 Inactive",
+                  DISCHARGING: "🔻 Décharge", ERROR: "⚠️ Erreur de charge" }
+        return s ? (t[s] || s) : ""
     }
     function chargingStatusColor() {
-        if (!carData || !carData.battery) return Kirigami.Theme.textColor
-        var s = String(carData.battery.charging_status || "")
-        if (s.indexOf("Charging") >= 0) return "#3daee9"
-        if (s.indexOf("Done")     >= 0) return "#27ae60"
+        var s = hasData ? carData.battery.charging_status : ""
+        if (s === "CHARGING" || s === "SMART_CHARGING") return "#3daee9"
+        if (s === "DONE")  return "#27ae60"
+        if (s === "ERROR") return "#e74c3c"
         return Kirigami.Theme.textColor
+    }
+    function lockText() {
+        var l = hasData && carData.exterior ? carData.exterior.lock : null
+        return l === "LOCKED" ? "🔒 Verrouillée" : l === "UNLOCKED" ? "🔓 Déverrouillée" : ""
+    }
+    function lockColor() {
+        return hasData && carData.exterior && carData.exterior.lock === "UNLOCKED" ? "#f39c12" : "#27ae60"
+    }
+    // prefix : "door_", "window_" ou "" pour le coffre, le capot, le port de charge et le toit
+    function openText(prefix) {
+        if (!hasData || !carData.exterior || !carData.exterior.known) return "--"
+        var names = { front_left: "av. gauche", front_right: "av. droite", rear_left: "arr. gauche", rear_right: "arr. droite",
+                      hood: "capot", tailgate: "coffre", charge_port: "port de charge", sunroof: "toit" }
+        var found = []
+        carData.exterior.open.forEach(function(k) {
+            var corner = k.indexOf("door_") === 0 || k.indexOf("window_") === 0
+            if (prefix ? k.indexOf(prefix) === 0 : !corner)
+                found.push(names[prefix ? k.slice(prefix.length) : k] || k)
+        })
+        return found.length ? "⚠️ Ouvert : " + found.join(", ") : "\u2705 Fermé"
+    }
+    function climateText() {
+        if (!hasData || !carData.climate || !carData.climate.status) return "--"
+        var c = carData.climate
+        if (!c.active) return c.status === "START_ATTEMPT" || c.status === "START_AFTER_DELAY" ? "Démarrage…" : "Arrêtée"
+        var what = c.action === "HEATING" ? "🔥 Chauffage" : c.action === "COOLING" || c.action === "COOLING_FAST" ? "❄️ Refroidissement" : "En marche"
+        return what + (c.time_remaining_min ? " (" + c.time_remaining_min + " min)" : "")
+    }
+    function availabilityText() {
+        if (!hasData || !carData.availability) return "--"
+        var a = carData.availability
+        if (a.usage === "DRIVING") return "🚗 En route"
+        if (a.status === "AVAILABLE") return "En ligne"
+        if (a.status !== "UNAVAILABLE") return "--"
+        var why = { NO_INTERNET: "sans réseau", POWER_SAVING_MODE: "économie d'énergie", CAR_IN_USE: "en utilisation",
+                    OTA_INSTALLATION_IN_PROGRESS: "mise à jour", SERVICE_MODE_ACTIVE: "en entretien" }
+        return "Hors ligne" + (why[a.reason] ? " (" + why[a.reason] + ")" : "")
+    }
+    function healthProblems() {
+        var h = carData.health
+        return [h.brake_fluid, h.coolant, h.washer_fluid, h.battery_12v].some(function(w) { return w && w !== "NO_WARNING" })
+               || (h.failed_lights || []).length > 0
     }
     function healthSummaryText() {
-        if (!carData || !carData.health) return "--"
-        var sw = String(carData.health.service_warning || "")
-        if (sw.indexOf("No Warning") >= 0) return "\u2705 OK"
-        if (sw.indexOf("Required")   >= 0) return "⚠️ Service requis"
-        if (sw.indexOf("Almost")     >= 0) return "🔔 Bientôt"
-        return sw
+        if (!hasData || !carData.health) return "--"
+        var sw = carData.health.service_warning || ""
+        if (sw.indexOf("OVERDUE") >= 0) return "⚠️ Entretien en retard"
+        if (sw.indexOf("ALMOST")  >= 0) return "🔔 Entretien bientôt"
+        if (/_TIME$/.test(sw))          return "⚠️ Entretien requis"
+        if (healthProblems())           return "⚠️ À vérifier"
+        return sw === "NO_WARNING" ? "\u2705 OK" : "--"
     }
     function healthSummaryColor() {
-        if (!carData || !carData.health) return Kirigami.Theme.textColor
-        var sw = String(carData.health.service_warning || "")
-        if (sw.indexOf("No Warning") >= 0) return "#27ae60"
-        if (sw.indexOf("Required")   >= 0) return "#e74c3c"
-        if (sw.indexOf("Almost")     >= 0) return "#f39c12"
-        return Kirigami.Theme.textColor
+        var t = healthSummaryText()
+        return t.indexOf("OK") >= 0 ? "#27ae60" : t.indexOf("retard") >= 0 || t.indexOf("requis") >= 0 ? "#e74c3c"
+             : t === "--" ? Kirigami.Theme.textColor : "#f39c12"
     }
     function fmtWarning(val) {
         if (!val) return "--"
-        var s = String(val)
-        if (s.indexOf("No Warning") >= 0) return "\u2705 Normal"
-        if (s.indexOf("Too Low")    >= 0) return "⚠️ Bas"
-        return s
+        return { NO_WARNING: "\u2705 Normal", TOO_LOW: "⚠️ Trop bas", CRITICALLY_LOW: "⚠️ Critique" }[val] || "⚠️ " + val
     }
 }

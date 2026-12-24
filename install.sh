@@ -52,13 +52,13 @@ else
 fi
 
 # Installer/mettre à jour les dépendances dans le venv
-echo -e "  Installation de pypolestar et httpx dans le venv…"
+echo -e "  Installation de unofficial-polestar-api dans le venv…"
 "$VENV_PYTHON" -m pip install --quiet --upgrade pip
-"$VENV_PYTHON" -m pip install --quiet "pypolestar>=1.0.0" httpx
+"$VENV_PYTHON" -m pip install --quiet httpx "unofficial-polestar-api==0.4.0"
 
 # Vérification
-if "$VENV_PYTHON" -c "import pypolestar, httpx" 2>/dev/null; then
-    echo -e "${GREEN}  ✓ pypolestar et httpx installés avec succès${RESET}"
+if "$VENV_PYTHON" -c "import polestar_api, httpx" 2>/dev/null; then
+    echo -e "${GREEN}  ✓ unofficial-polestar-api installé avec succès${RESET}"
 else
     echo -e "${RED}❌ Échec de l'installation des dépendances Python.${RESET}"
     exit 1
@@ -68,29 +68,33 @@ fi
 echo -e "\n${BOLD}[2/5] Configuration des identifiants Polestar…${RESET}"
 
 mkdir -p "$CONFIG_DIR"
+OVERWRITE=""
 CONFIG_FILE="$CONFIG_DIR/config.json"
 
 if [ -f "$CONFIG_FILE" ]; then
     echo -e "${YELLOW}  ℹ  Fichier config existant détecté.${RESET}"
-    read -p "  Écraser la configuration ? [o/N] " OVERWRITE
+    read -r -p "  Écraser la configuration ? [o/N] " OVERWRITE
     [[ "$OVERWRITE" =~ ^[Oo]$ ]] || echo "  → Config conservée."
 fi
 
 if [[ "$OVERWRITE" =~ ^[Oo]$ ]] || [ ! -f "$CONFIG_FILE" ]; then
     echo ""
-    read -p "  Email Polestar ID: " POLESTAR_EMAIL
-    read -s -p "  Mot de passe Polestar: " POLESTAR_PASS
+    read -r -p "  Email Polestar ID: " POLESTAR_EMAIL
+    read -r -s -p "  Mot de passe Polestar: " POLESTAR_PASS
     echo ""
-    read -p "  VIN de votre Polestar (laisser vide pour auto-détection): " POLESTAR_VIN
+    read -r -p "  VIN de votre Polestar (laisser vide pour auto-détection): " POLESTAR_VIN
 
-    cat > "$CONFIG_FILE" <<EOF
-{
-    "username": "$POLESTAR_EMAIL",
-    "password": "$POLESTAR_PASS",
-    "vin": $( [ -z "$POLESTAR_VIN" ] && echo "null" || echo "\"$POLESTAR_VIN\"" )
-}
-EOF
-    chmod 600 "$CONFIG_FILE"
+    # json.dumps échappe les guillemets et barres obliques ; les valeurs passent par
+    # l'entrée standard pour ne pas apparaître dans la liste des processus.
+    printf '%s\0' "$POLESTAR_EMAIL" "$POLESTAR_PASS" "$POLESTAR_VIN" | (umask 077; "$VENV_PYTHON" -c '
+import json, os, sys
+user, password, vin = sys.stdin.buffer.read().decode().split("\0")[:3]
+tmp = sys.argv[1] + ".new"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump({"username": user, "password": password, "vin": vin.strip() or None}, f, indent=2, ensure_ascii=False)
+os.replace(tmp, sys.argv[1])
+' "$CONFIG_FILE")
+    unset POLESTAR_PASS
     echo -e "${GREEN}  ✓ Configuration sauvegardée (permissions: 600)${RESET}"
 fi
 
@@ -119,14 +123,17 @@ echo -e "${GREEN}  ✓ Service configuré avec le venv: $VENV_PYTHON${RESET}"
 
 systemctl --user daemon-reload
 systemctl --user enable polestar-plasmoid.service
-systemctl --user start  polestar-plasmoid.service
-echo -e "${GREEN}  ✓ Service systemd activé et démarré${RESET}"
+systemctl --user stop polestar-plasmoid.service
 
-# Tester la connexion API
+# Tester la connexion API (daemon arrêté, pour ne pas se connecter deux fois)
 echo -e "\n  Test de la connexion API Polestar…"
 "$VENV_PYTHON" "$DAEMON_DEST/polestar_daemon.py" once && \
     echo -e "${GREEN}  ✓ Connexion réussie ! Données récupérées.${RESET}" || \
     echo -e "${YELLOW}  ⚠  Premier test échoué — vérifiez vos identifiants. Le daemon réessaiera.${RESET}"
+
+# Démarre aussi la nouvelle version lors d'une mise à jour
+systemctl --user start polestar-plasmoid.service
+echo -e "${GREEN}  ✓ Service systemd activé et démarré${RESET}"
 
 # ── 5. Installer le plasmoid ──────────────────────────────────────────────────
 echo -e "\n${BOLD}[5/5] Installation du plasmoid KDE…${RESET}"

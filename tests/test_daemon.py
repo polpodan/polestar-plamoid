@@ -1,0 +1,335 @@
+"""Tests hors ligne du daemon, avec un faux PolestarApi.
+
+~/.local/share/polestar-plasmoid/venv/bin/python3 -m unittest discover tests
+"""
+import asyncio
+import http.client
+import importlib
+import json
+import logging
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+
+import httpx
+from grpclib.const import Status
+from grpclib.exceptions import GRPCError, StreamTerminatedError
+from polestar_api.exceptions import ApiError, AuthError, MfaRequiredError
+from polestar_api.models.battery import Battery, ChargerConnectionStatus, ChargingStatus
+from polestar_api.models.common import Timestamp
+from polestar_api.models.exterior import (CentralLockStatus, DoorsStatus, DoorStatus, ExteriorStatus, LockStatus,
+                                          OpenStatus, TailgateStatus)
+from polestar_api.models.health import ExteriorLightWarning, Health, LowVoltageBatteryWarning, ServiceWarning
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "daemon"))
+VIN, VIN2 = "YSMTEST0000000001", "YSMTEST0000000002"
+H = {"X-Polestar-Plasmoid": "1"}
+LAT = 46.812345
+
+
+class FakeCar:
+    """N'accepte que les lectures : toute autre méthode fait échouer le test."""
+
+    def __init__(self, vin):
+        self.vin, self.model_name, self.model_year = vin, "Polestar 2", 2023
+
+    def __getattr__(self, attr):
+        if not attr.startswith("get_"):
+            raise AssertionError(f"commande interdite : {attr}")
+
+        async def read():
+            FakeApi.calls.append(attr)
+            err = FakeApi.errors.get(attr)
+            if err:
+                raise err
+            return FakeApi.values.get(attr)
+        return read
+
+
+class FakeApi:
+    made, calls, errors, values = [], [], {}, {}
+    init_fail = None
+    vins = [VIN]
+
+    def __init__(self, email, password):
+        self.closed = False
+        FakeApi.made.append(self)
+
+    async def async_init(self):
+        if self.init_fail:
+            raise self.init_fail
+
+    async def get_vehicles(self):
+        return [FakeCar(v) for v in self.vins]
+
+    async def close(self):
+        self.closed = True
+
+
+def values():
+    return {
+        "get_battery": Battery(charge_level=80.0, range_km=320, charging_status=ChargingStatus.IDLE,
+                               charger_connection_status=ChargerConnectionStatus.CONNECTED,
+                               timestamp=Timestamp(seconds=1798064411)),
+        "get_target_soc": NS(target_level=90),
+        "get_amp_limit": NS(amperage_limit=48),
+        "get_odometer": NS(odometer_meters=62205500, trip_meter_automatic_km=35.200001,
+                           trip_meter_manual_km=1429.4, timestamp=None),
+        "get_exterior": ExteriorStatus(
+            central_lock=CentralLockStatus(lock_status=LockStatus.UNLOCKED),
+            doors=DoorsStatus(front_left=DoorStatus(open_status=OpenStatus.AJAR),
+                              rear_right=DoorStatus(open_status=OpenStatus.CLOSED)),
+            tailgate=TailgateStatus(status=DoorStatus(open_status=OpenStatus.OPEN))),
+        "get_health": Health(service_warning=ServiceWarning.NO_WARNING,
+                             low_voltage_battery_warning=LowVoltageBatteryWarning.TOO_LOW,
+                             low_beam_left_warning=ExteriorLightWarning.FAILURE),
+        "get_weather": NS(temperature_celsius=-12.34),
+        "get_mycars": NS(details=NS(installed_software_version="5.0.10", model_name="Polestar 2", model_year="2023")),
+        "get_software_info": NS(new_sw_version="5.0.10", state=NS(name="INSTALLATION_COMPLETED")),
+        "get_location": NS(coordinate=NS(latitude=LAT, longitude=-71.2), timestamp=None),
+    }
+
+
+class Base(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = {"POLESTAR_CONFIG_DIR": f"{self.tmp.name}/c", "POLESTAR_DATA_DIR": f"{self.tmp.name}/d",
+               "POLESTAR_PORT": "0"}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        import polestar_daemon
+        self.d = importlib.reload(polestar_daemon)
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        for k, v in dict(made=[], calls=[], errors={}, values=values(), init_fail=None, vins=[VIN]).items():
+            setattr(FakeApi, k, v)
+        p = mock.patch("polestar_api.PolestarApi", FakeApi)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def conf(self, **kw):
+        self.d.write_private(self.d.CONFIG_FILE, json.dumps({"username": "a@b.c", "password": "p", "vin": VIN, **kw}))
+
+    def data(self, daemon):
+        return json.loads(daemon.state.body())
+
+
+class Cycles(Base):
+    async def test_one_login_for_many_cycles(self):
+        self.conf()
+        dm = self.d.Daemon()
+        for _ in range(5):
+            self.assertEqual(await dm.cycle(0), (0, 900))
+        self.assertEqual((len(FakeApi.made), FakeApi.calls.count("get_battery")), (1, 5))
+        self.assertEqual(FakeApi.calls.count("get_mycars"), 1)  # lecture lente
+        self.assertEqual(self.data(dm)["software"]["installed"], "5.0.10")
+        await dm.session.close()
+        self.assertTrue(FakeApi.made[0].closed)
+
+    async def test_conversion(self):
+        self.conf()
+        dm = self.d.Daemon()
+        await dm.cycle(0)
+        d = self.data(dm)
+        self.assertEqual(d["exterior"], {"lock": "UNLOCKED", "known": 3, "open": ["door_front_left", "tailgate"]})
+        self.assertEqual((d["health"]["failed_lights"], d["health"]["battery_12v"]), (["low_beam_left"], "TOO_LOW"))
+        self.assertEqual((d["battery"]["charger_connected"], d["battery"]["charge_limit_pct"]), ("CONNECTED", 90))
+        self.assertEqual(d["odometer"]["trip_auto_km"], 35.2)
+        self.assertEqual(d["outside_temp_c"], -12.3)
+        self.assertEqual(d["software"], {"installed": "5.0.10", "available": None, "state": None})
+        self.assertIsNone(d["climate"])
+
+    async def test_location_is_opt_in_and_never_saved(self):
+        self.conf()
+        dm = self.d.Daemon()
+        await dm.cycle(0)
+        self.assertNotIn("get_location", FakeApi.calls)
+        self.conf(show_location=True)
+        await dm.cycle(0)
+        self.assertEqual(self.data(dm)["location"]["lat"], LAT)
+        dm.state.error("x")
+        self.assertNotIn(str(LAT), self.d.DATA_FILE.read_text())
+        dm.config_changed({"show_location"})
+        self.assertIsNone(self.data(dm)["location"])
+        self.assertFalse(dm.new_config)  # pas de nouvelle connexion
+
+    async def test_optional_failures_do_not_hide_the_rest(self):
+        self.conf()
+        FakeApi.errors = {"get_health": GRPCError(Status.UNIMPLEMENTED), "get_exterior": GRPCError(Status.INTERNAL)}
+        dm = self.d.Daemon()
+        for _ in range(2):
+            self.assertEqual(await dm.cycle(0), (0, 900))
+        d = self.data(dm)
+        self.assertEqual((d["status"], d["health"], d["exterior"], d["battery"]["level_pct"]), ("ok", None, None, 80.0))
+        self.assertEqual((FakeApi.calls.count("get_health"), FakeApi.calls.count("get_exterior")), (1, 2))
+
+    async def test_network_error_keeps_data_and_session(self):
+        self.conf()
+        dm = self.d.Daemon()
+        await dm.cycle(0)
+        before = self.data(dm)["last_update"]
+        FakeApi.errors = {"get_battery": OSError("x")}
+        self.assertEqual(await dm.cycle(0), (1, 60))
+        self.assertEqual(await dm.cycle(1), (2, 120))
+        got = self.data(dm)
+        self.assertEqual((got["status"], got["battery"]["level_pct"], got["last_update"]), ("error", 80.0, before))
+        FakeApi.errors = {}
+        await dm.cycle(2)
+        got = self.data(dm)
+        self.assertEqual((got["status"], len(FakeApi.made)), ("ok", 1))
+        self.assertNotIn("error", got)
+
+    async def test_classify(self):
+        for exc, kind in (
+            (httpx.ConnectError("x"), "network"), (StreamTerminatedError("x"), "network"), (TimeoutError(), "network"),
+            (GRPCError(Status.UNAVAILABLE), "network"), (GRPCError(Status.RESOURCE_EXHAUSTED), "limited"),
+            (ApiError("x", 429), "limited"), (MfaRequiredError("x"), "credentials"),
+            (AuthError("Invalid username or password"), "credentials"), (AuthError("Keycloak login failed"), "other"),
+            (GRPCError(Status.UNAUTHENTICATED), "other"),
+        ):
+            self.assertEqual(self.d.classify(exc)[0], kind, repr(exc))
+
+    async def test_rate_limit_slows_down(self):
+        self.conf()
+        FakeApi.errors = {"get_weather": GRPCError(Status.RESOURCE_EXHAUSTED)}
+        self.assertEqual(await self.d.Daemon().cycle(0), (1, 3600))
+
+    async def test_bad_password_backs_off(self):
+        self.conf()
+        FakeApi.init_fail = AuthError("Invalid username or password")
+        dm = self.d.Daemon()
+        waits, n = [], 0
+        for _ in range(7):
+            n, w = await dm.cycle(n)
+            waits.append(w)
+        self.assertEqual(waits, [900, 1800, 3600, 7200, 14400, 21600, 21600])
+        self.assertIsNone(dm.session.api)
+
+    async def test_other_error_reconnects(self):
+        self.conf()
+        dm = self.d.Daemon()
+        await dm.cycle(0)
+        FakeApi.errors = {"get_battery": GRPCError(Status.UNAUTHENTICATED)}
+        await dm.cycle(0)
+        FakeApi.errors = {}
+        await dm.cycle(1)
+        self.assertEqual(len(FakeApi.made), 2)
+
+    async def test_old_format_is_ignored(self):
+        self.d.write_private(self.d.DATA_FILE, json.dumps({"status": "ok", "battery": {"charging_status": "Idle"}}))
+        self.assertNotIn("battery", self.data(self.d.Daemon()))
+
+    async def test_vin_choice(self):
+        FakeApi.vins = [VIN2, VIN]
+        for vin, want in ((VIN2, VIN2), (None, VIN), ("INCONNU", VIN)):
+            self.conf(vin=vin)
+            dm = self.d.Daemon()
+            await dm.cycle(0)
+            self.assertEqual(self.data(dm)["car"]["vin"], want)
+
+    async def test_no_config_waits(self):
+        dm = self.d.Daemon()
+        self.assertEqual(await dm.cycle(0), (0, None))
+        self.assertEqual(self.data(dm)["status"], "error")
+
+    async def test_data_survives_restart(self):
+        self.conf()
+        await self.d.Daemon().cycle(0)
+        self.assertEqual(self.data(self.d.Daemon())["battery"]["level_pct"], 80.0)
+        self.assertEqual(stat.S_IMODE(self.d.DATA_FILE.stat().st_mode), 0o600)
+
+
+class Http(Base):
+    async def asyncSetUp(self):
+        self.dm = self.d.Daemon()
+        self.srv = self.d.start_http_server(self.dm.state, self.dm.request_refresh, self.dm.config_changed)
+        self.port = self.srv.server_address[1]
+
+    async def asyncTearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    async def req(self, method, path, body=None, headers=None):
+        def go():
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            c.request(method, path, body, headers or {})
+            r = c.getresponse()
+            out = r.status, dict(r.getheaders()), r.read()
+            c.close()
+            return out
+        return await asyncio.to_thread(go)
+
+    async def test_web_pages_are_refused(self):
+        body = json.dumps({"username": "pirate"})
+        for method, path, h in (
+            ("GET", "/data", {"Origin": "https://site.example"}),
+            ("GET", "/data", {"Sec-Fetch-Site": "cross-site"}),
+            ("GET", "/data", {"Host": f"site.example:{self.port}"}),
+            ("POST", "/config", {"Content-Type": "text/plain"}),
+            ("POST", "/config", {**H, "Origin": "null"}),
+            ("POST", "/config", {**H, "Host": "site.example"}),
+            ("POST", "/refresh", {}),
+        ):
+            code, hdr, _ = await self.req(method, path, body if method == "POST" else None, h)
+            self.assertEqual(code, 403, (method, path, h))
+            self.assertNotIn("Access-Control-Allow-Origin", hdr)
+        self.assertGreaterEqual((await self.req("OPTIONS", "/config", None, {"Origin": "https://x"}))[0], 400)
+        self.assertFalse(self.d.CONFIG_FILE.exists())
+
+    async def test_widget_is_served(self):
+        code, hdr, body = await self.req("GET", "/data")
+        self.assertEqual((code, json.loads(body)["status"]), (200, "connecting"))
+        self.assertNotIn("Access-Control-Allow-Origin", hdr)
+
+    async def test_refresh_is_limited(self):
+        codes = [(await self.req("POST", "/refresh", None, H))[0] for _ in range(2)]
+        self.assertEqual(codes, [202, 429])
+        await asyncio.wait_for(self.dm.wake.wait(), 1)
+
+    async def test_config_update(self):
+        self.conf()
+        pw = 'é"\\ $x'
+        code, _, _ = await self.req("POST", "/config", json.dumps({"password": pw, "vin": ""}), H)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.d.read_config(), {"username": "a@b.c", "password": pw, "vin": None})
+        self.assertEqual(stat.S_IMODE(self.d.CONFIG_FILE.stat().st_mode), 0o600)
+        self.assertTrue(self.dm.new_config)
+        for bad in ("[]", "{", json.dumps({"username": 5}), '{"show_location": 1}', "x" * 9000):
+            self.assertEqual((await self.req("POST", "/config", bad, H))[0], 400)
+
+
+class Run(Base):
+    async def until(self, cond):
+        for _ in range(200):
+            if cond():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("délai dépassé")
+
+    async def test_configure_then_change_then_stop(self):
+        dm = self.d.Daemon()
+        run = asyncio.create_task(dm.run())
+        await self.until(lambda: self.data(dm)["status"] == "error")  # pas de config
+        dm.config_changed(self.d.update_config({"username": "u1", "password": "p1"}))
+        await self.until(lambda: self.data(dm)["status"] == "ok")
+        dm.config_changed(self.d.update_config({"username": "u2"}))
+        await self.until(lambda: len(FakeApi.made) == 2 and self.data(dm)["status"] == "ok")
+        self.assertEqual(self.data(dm)["car"]["username"], "u2")
+        self.assertTrue(FakeApi.made[0].closed)
+        n = FakeApi.calls.count("get_battery")
+        dm.request_refresh()
+        await self.until(lambda: FakeApi.calls.count("get_battery") == n + 1)
+        dm.stop()
+        await asyncio.wait_for(run, 3)
+        self.assertTrue(FakeApi.made[1].closed)
+
+
+if __name__ == "__main__":
+    unittest.main()
