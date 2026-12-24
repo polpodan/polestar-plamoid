@@ -6,7 +6,7 @@
         "Description[fr]": "Moniteur de voiture Polestar — batterie, autonomie, odomètre",
         "Icon": "car",
         "Id": "com.polestar.plasmoid",
-        "Version": "2.0.0",
+        "Version": "2.1.0",
         "License": "GPL-2.0-only",
         "Authors": [
             {

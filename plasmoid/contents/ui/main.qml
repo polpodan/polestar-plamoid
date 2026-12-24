@@ -1,6 +1,6 @@
 /*
- * Polestar Hub — KDE Plasma 6  v2.0
- * - Compatible daemon v2.0 (pypolestar 1.x + gRPC)
+ * Polestar Hub — KDE Plasma 6  v2.1
+ * - Compatible daemon v2.1 (session unique, dernières données conservées)
  * - Affiche le type de charge AC/DC et les données gRPC enrichies
  */
 
@@ -21,7 +21,12 @@ PlasmoidItem {
     property var    carData:   null
     property bool   loading:   true
     property string lastError: ""
+    property string saveError: ""
     property bool   showSettings: false
+
+    // Des données restent affichées même si le dernier essai a échoué
+    readonly property bool hasData: Boolean(carData && carData.battery)
+    readonly property bool refreshing: Boolean(carData && carData.refreshing)
 
     readonly property string apiBase: "http://127.0.0.1:47268"
 
@@ -29,9 +34,10 @@ PlasmoidItem {
     property string editEmail: ""
     property string editPass:  ""
     property string editVin:   ""
+    property string savedVin:  ""
 
     Timer {
-        interval: 10000; running: true; repeat: true
+        interval: root.refreshing ? 2000 : 10000; running: true; repeat: true
         triggeredOnStart: true
         onTriggered: loadData()
     }
@@ -67,21 +73,36 @@ PlasmoidItem {
         var xhr = new XMLHttpRequest()
         xhr.open("POST", apiBase + "/config")
         xhr.setRequestHeader("Content-Type", "application/json")
+        xhr.setRequestHeader("X-Polestar-Plasmoid", "1")
         xhr.onreadystatechange = function() {
             if (xhr.readyState !== XMLHttpRequest.DONE) return
             if (xhr.status === 200) {
+                editPass = ""
+                saveError = ""
                 showSettings = false
-                loading = true
                 loadData()
             } else {
-                lastError = "Erreur lors de la sauvegarde"
+                saveError = "La sauvegarde a échoué. Le daemon est-il démarré ?"
             }
         }
         var payload = {}
         if (editEmail) payload.username = editEmail
         if (editPass)  payload.password = editPass
-        if (editVin)   payload.vin      = editVin
+        // Un VIN vidé est envoyé aussi : il redemande l'auto-détection
+        if (editVin.trim() !== savedVin) payload.vin = editVin.trim()
+        if (Object.keys(payload).length === 0) { showSettings = false; return }
         xhr.send(JSON.stringify(payload))
+    }
+
+    // Demande au daemon d'interroger Polestar maintenant
+    function refreshNow() {
+        var xhr = new XMLHttpRequest()
+        xhr.open("POST", apiBase + "/refresh")
+        xhr.setRequestHeader("X-Polestar-Plasmoid", "1")
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState === XMLHttpRequest.DONE) loadData()
+        }
+        xhr.send()
     }
 
     // ── Icône compacte ────────────────────────────────────────────────────────
@@ -92,13 +113,12 @@ PlasmoidItem {
         Kirigami.Icon {
             anchors.fill: parent; anchors.margins: 2
             source: Qt.resolvedUrl("../icons/polestar.svg"); fallback: "car"
-            opacity: loading ? 0.4 : 1.0
+            opacity: !hasData ? 0.4 : lastError !== "" ? 0.6 : 1.0
             Behavior on opacity { NumberAnimation { duration: 300 } }
         }
 
         Rectangle {
-            visible: Boolean(!loading && carData && carData.status === "ok"
-                     && carData.battery && carData.battery.level_pct !== null)
+            visible: Boolean(hasData && carData.battery.level_pct !== null)
             anchors { bottom: parent.bottom; right: parent.right; bottomMargin: -1; rightMargin: -2 }
             width: lbl.implicitWidth + 5
             height: Kirigami.Units.gridUnit * 0.72
@@ -112,7 +132,7 @@ PlasmoidItem {
         }
 
         PlasmaComponents.BusyIndicator {
-            anchors.centerIn: parent; visible: loading; running: loading
+            anchors.centerIn: parent; visible: loading && !hasData; running: visible
             width: parent.width * 0.7; height: width
         }
 
@@ -149,19 +169,24 @@ PlasmoidItem {
                     PlasmaComponents.ToolTip.visible: hovered
                     onClicked: {
                         if (!showSettings && carData && carData.car) {
-                            editEmail = "" // Laisser vide si inchangé
-                            editPass = ""
-                            editVin = carData.car.vin || ""
+                            savedVin = carData.car.vin || ""
+                        }
+                        if (!showSettings) {
+                            emailField.text = "" // Laisser vide si inchangé
+                            passField.text = ""
+                            vinField.text = savedVin
+                            saveError = ""
                         }
                         showSettings = !showSettings
                     }
                 }
                 PlasmaComponents.ToolButton {
                     visible: !showSettings
+                    enabled: !root.refreshing
                     icon.name: "view-refresh"; display: QQC2.AbstractButton.IconOnly
-                    PlasmaComponents.ToolTip.text: "Rafraîchir"
+                    PlasmaComponents.ToolTip.text: root.refreshing ? "Rafraîchissement…" : "Rafraîchir"
                     PlasmaComponents.ToolTip.visible: hovered
-                    onClicked: { loading = true; loadData() }
+                    onClicked: refreshNow()
                 }
             }
         }
@@ -192,6 +217,7 @@ PlasmoidItem {
                         Layout.fillWidth: true; spacing: 2
                         PlasmaComponents.Label { text: "Email Polestar ID"; opacity: 0.6 }
                         PlasmaComponents.TextField {
+                            id: emailField
                             Layout.fillWidth: true
                             placeholderText: (carData && carData.car && carData.car.username) || "email@exemple.com"
                             onTextChanged: editEmail = text
@@ -202,6 +228,7 @@ PlasmoidItem {
                         Layout.fillWidth: true; spacing: 2
                         PlasmaComponents.Label { text: "Mot de passe"; opacity: 0.6 }
                         PlasmaComponents.TextField {
+                            id: passField
                             Layout.fillWidth: true
                             echoMode: TextInput.Password
                             placeholderText: "••••••••"
@@ -213,8 +240,8 @@ PlasmoidItem {
                         Layout.fillWidth: true; spacing: 2
                         PlasmaComponents.Label { text: "VIN du véhicule"; opacity: 0.6 }
                         PlasmaComponents.TextField {
+                            id: vinField
                             Layout.fillWidth: true
-                            text: editVin
                             placeholderText: "Auto-détection si vide"
                             onTextChanged: editVin = text
                         }
@@ -229,8 +256,8 @@ PlasmoidItem {
 
                     Kirigami.InlineMessage {
                         Layout.fillWidth: true
-                        type: Kirigami.MessageType.Information
-                        text: "Le daemon redémarrera la connexion après sauvegarde."
+                        type: saveError !== "" ? Kirigami.MessageType.Error : Kirigami.MessageType.Information
+                        text: saveError !== "" ? saveError : "La connexion sera refaite dès la sauvegarde."
                         visible: true
                     }
 
@@ -287,7 +314,7 @@ PlasmoidItem {
 
                     // Chargement
                     ColumnLayout {
-                        visible: loading; Layout.fillWidth: true; Layout.alignment: Qt.AlignHCenter
+                        visible: loading && !hasData; Layout.fillWidth: true; Layout.alignment: Qt.AlignHCenter
                         PlasmaComponents.BusyIndicator { Layout.alignment: Qt.AlignHCenter; running: true }
                         PlasmaComponents.Label {
                             Layout.alignment: Qt.AlignHCenter
@@ -297,13 +324,17 @@ PlasmoidItem {
 
                     // Erreur
                     Kirigami.InlineMessage {
-                        visible: !loading && lastError !== ""; Layout.fillWidth: true
-                        type: Kirigami.MessageType.Error; text: lastError; showCloseButton: false
+                        visible: lastError !== ""; Layout.fillWidth: true
+                        type: hasData ? Kirigami.MessageType.Warning : Kirigami.MessageType.Error
+                        text: hasData && carData.last_update
+                              ? lastError + "\nDonnées du " + Qt.formatDateTime(new Date(carData.last_update), "d MMM, hh:mm") + "."
+                              : lastError
+                        showCloseButton: false
                     }
 
                     // ── Batterie ──────────────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok"
+                        visible: hasData
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -351,7 +382,9 @@ PlasmoidItem {
                                         if (!carData || !carData.battery) return "--"
                                         var m = carData.battery.time_to_full_min
                                         if (m === null || m === undefined) return "--"
-                                        if (m === 0) return "Chargé \u2713"
+                                        // 0 veut aussi dire « pas en charge »
+                                        if (m === 0) return (carData.battery.level_pct >= 100 || carData.battery.charging_status === "Done")
+                                                            ? "Chargé \u2713" : "--"
                                         var h = Math.floor(m / 60)
                                         return h > 0 ? (h + "h " + (m % 60) + "min") : (m + " min")
                                     }
@@ -383,7 +416,7 @@ PlasmoidItem {
 
                     // ── Sécurité & Confort ────────────────────────────────────
                     Kirigami.Card {
-                        visible: Boolean(!loading && carData && carData.status === "ok" && carData.safety)
+                        visible: Boolean(hasData && carData.safety)
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -397,28 +430,28 @@ PlasmoidItem {
                                 InfoRow {
                                     label: "🔒  Verrouillage"
                                     value: {
-                                        if (!carData.safety || carData.safety.is_locked === null) return "--"
+                                        if (!carData || !carData.safety || carData.safety.is_locked === null) return "--"
                                         return carData.safety.is_locked ? "Verrouillée" : "Déverrouillée ⚠️"
                                     }
                                 }
                                 InfoRow {
                                     label: "🌡️  Climatisation"
                                     value: {
-                                        if (!carData.safety || carData.safety.climate_active === null) return "--"
+                                        if (!carData || !carData.safety || carData.safety.climate_active === null) return "--"
                                         return carData.safety.climate_active ? "En cours ❄️" : "Arrêtée"
                                     }
                                 }
                                 InfoRow {
                                     label: "🚪  Portes"
                                     value: {
-                                        if (!carData.safety || carData.safety.doors_open === null) return "--"
+                                        if (!carData || !carData.safety || carData.safety.doors_open === null) return "--"
                                         return carData.safety.doors_open ? "Ouvertes ⚠️" : "Fermées"
                                     }
                                 }
                                 InfoRow {
                                     label: "🪟  Fenêtres"
                                     value: {
-                                        if (!carData.safety || carData.safety.windows_open === null) return "--"
+                                        if (!carData || !carData.safety || carData.safety.windows_open === null) return "--"
                                         return carData.safety.windows_open ? "Ouvertes ⚠️" : "Fermées"
                                     }
                                 }
@@ -428,7 +461,7 @@ PlasmoidItem {
 
                     // ── Odomètre ──────────────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok"
+                        visible: hasData
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -458,7 +491,7 @@ PlasmoidItem {
 
                     // ── Santé ─────────────────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok"
+                        visible: hasData
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -495,7 +528,7 @@ PlasmoidItem {
 
                     // ── Raccourcis ────────────────────────────────────────────
                     Kirigami.Card {
-                        visible: !loading && carData && carData.status === "ok"
+                        visible: hasData
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
