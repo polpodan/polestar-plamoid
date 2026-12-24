@@ -1,6 +1,6 @@
 [Unit]
 Description=Polestar Plasmoid Daemon
-Documentation=https://github.com/pypolestar/pypolestar
+Documentation=https://github.com/kildahldev/unofficial-polestar-api
 After=network-online.target
 Wants=network-online.target
 

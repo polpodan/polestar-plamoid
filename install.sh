@@ -52,13 +52,13 @@ else
 fi
 
 # Installer/mettre à jour les dépendances dans le venv
-echo -e "  Installation de pypolestar et httpx dans le venv…"
+echo -e "  Installation de unofficial-polestar-api dans le venv…"
 "$VENV_PYTHON" -m pip install --quiet --upgrade pip
-"$VENV_PYTHON" -m pip install --quiet "pypolestar>=1.13,<2" httpx
+"$VENV_PYTHON" -m pip install --quiet httpx "unofficial-polestar-api==0.4.0"
 
 # Vérification
-if "$VENV_PYTHON" -c "import pypolestar, httpx" 2>/dev/null; then
-    echo -e "${GREEN}  ✓ pypolestar et httpx installés avec succès${RESET}"
+if "$VENV_PYTHON" -c "import polestar_api, httpx" 2>/dev/null; then
+    echo -e "${GREEN}  ✓ unofficial-polestar-api installé avec succès${RESET}"
 else
     echo -e "${RED}❌ Échec de l'installation des dépendances Python.${RESET}"
     exit 1
