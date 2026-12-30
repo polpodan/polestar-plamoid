@@ -101,9 +101,9 @@ fi
 # ── 3. Copier le daemon ───────────────────────────────────────────────────────
 echo -e "\n${BOLD}[3/5] Installation du daemon Python…${RESET}"
 cp "$DAEMON_SRC/polestar_daemon.py"  "$DAEMON_DEST/"
-cp "$DAEMON_SRC/polestar_climate.py" "$DAEMON_DEST/"
 chmod +x "$DAEMON_DEST/polestar_daemon.py"
-chmod +x "$DAEMON_DEST/polestar_climate.py"
+# Ancien script de climatisation (avant la 2.3) et ses fichiers
+rm -f "$DAEMON_DEST/polestar_climate.py" "$DAEMON_DEST/climate.log" "$DAEMON_DEST/climate_status.json"
 echo -e "${GREEN}  ✓ Daemon copié dans $DAEMON_DEST${RESET}"
 
 # ── 4. Installer le service systemd ──────────────────────────────────────────
@@ -173,10 +173,6 @@ echo ""
 echo -e "${BOLD}Vérification du service :${RESET}"
 echo -e "  ${CYAN}systemctl --user status polestar-plasmoid${RESET}"
 echo -e "  ${CYAN}journalctl --user -u polestar-plasmoid -f${RESET}"
-echo ""
-echo -e "${BOLD}Climatisation à distance :${RESET}"
-echo -e "  ${CYAN}$VENV_PYTHON ~/.local/share/polestar-plasmoid/polestar_climate.py start${RESET}"
-echo -e "  ${CYAN}$VENV_PYTHON ~/.local/share/polestar-plasmoid/polestar_climate.py stop${RESET}"
 echo ""
 echo -e "${YELLOW}⚠  Si le daemon ne démarre pas immédiatement, patientez 30s ou lancez :${RESET}"
 echo -e "  ${CYAN}systemctl --user restart polestar-plasmoid${RESET}"

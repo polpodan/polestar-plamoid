@@ -8,6 +8,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -24,6 +25,8 @@ from polestar_api.models.battery import Battery, ChargerConnectionStatus, Chargi
 from polestar_api.models.common import Timestamp
 from polestar_api.models.exterior import (CentralLockStatus, DoorsStatus, DoorStatus, ExteriorStatus, LockStatus,
                                           OpenStatus, TailgateStatus)
+from polestar_api.models.climate import ClimatizationInfo, ClimatizationRunningStatus
+from polestar_api.models.invocation import InvocationStatus
 from polestar_api.models.health import ExteriorLightWarning, Health, LowVoltageBatteryWarning, ServiceWarning
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "daemon"))
@@ -33,10 +36,24 @@ LAT = 46.812345
 
 
 class FakeCar:
-    """N'accepte que les lectures : toute autre méthode fait échouer le test."""
+    """N'accepte que les lectures et la climatisation : toute autre méthode fait échouer le test."""
 
     def __init__(self, vin):
         self.vin, self.model_name, self.model_year = vin, "Polestar 2", 2023
+
+    async def start_climate(self, **kw):
+        return await self._command("start", kw)
+
+    async def stop_climate(self):
+        return await self._command("stop", {})
+
+    async def _command(self, action, kw):
+        FakeApi.commands.append((action, kw))
+        if FakeApi.command_gate:
+            await FakeApi.command_gate.wait()
+        if isinstance(FakeApi.command_status, Exception):
+            raise FakeApi.command_status
+        return NS(response=NS(status=FakeApi.command_status))
 
     def __getattr__(self, attr):
         if not attr.startswith("get_"):
@@ -54,6 +71,7 @@ class FakeCar:
 class FakeApi:
     made, calls, errors, values = [], [], {}, {}
     init_fail = None
+    commands, command_status, command_gate = [], InvocationStatus.SUCCESS, None
     vins = [VIN]
 
     def __init__(self, email, password):
@@ -108,7 +126,8 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.d = importlib.reload(polestar_daemon)
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
-        for k, v in dict(made=[], calls=[], errors={}, values=values(), init_fail=None, vins=[VIN]).items():
+        for k, v in dict(made=[], calls=[], errors={}, values=values(), init_fail=None, vins=[VIN],
+                         commands=[], command_status=InvocationStatus.SUCCESS, command_gate=None).items():
             setattr(FakeApi, k, v)
         p = mock.patch("polestar_api.PolestarApi", FakeApi)
         p.start()
@@ -249,7 +268,8 @@ class Cycles(Base):
 class Http(Base):
     async def asyncSetUp(self):
         self.dm = self.d.Daemon()
-        self.srv = self.d.start_http_server(self.dm.state, self.dm.request_refresh, self.dm.config_changed)
+        self.srv = self.d.start_http_server(self.dm.state, self.dm.request_refresh, self.dm.config_changed,
+                                            self.dm.request_climate)
         self.port = self.srv.server_address[1]
 
     async def asyncTearDown(self):
@@ -276,6 +296,8 @@ class Http(Base):
             ("POST", "/config", {**H, "Origin": "null"}),
             ("POST", "/config", {**H, "Host": "site.example"}),
             ("POST", "/refresh", {}),
+            ("POST", "/climate", {}),
+            ("POST", "/climate", {**H, "Origin": "https://site.example"}),
         ):
             code, hdr, _ = await self.req(method, path, body if method == "POST" else None, h)
             self.assertEqual(code, 403, (method, path, h))
@@ -301,8 +323,143 @@ class Http(Base):
         self.assertEqual(self.d.read_config(), {"username": "a@b.c", "password": pw, "vin": None})
         self.assertEqual(stat.S_IMODE(self.d.CONFIG_FILE.stat().st_mode), 0o600)
         self.assertTrue(self.dm.new_config)
-        for bad in ("[]", "{", json.dumps({"username": 5}), '{"show_location": 1}', "x" * 9000):
+        for bad in ("[]", "{", json.dumps({"username": 5}), '{"show_location": 1}', '{"climate_control": 1}', "x" * 9000):
             self.assertEqual((await self.req("POST", "/config", bad, H))[0], 400)
+
+
+class Climate(Http):
+    """Hérite du serveur ; les tests de Http ne sont pas rejoués."""
+    START = {"action": "start", "temperature": 21}
+
+    async def asyncSetUp(self):
+        self.d.CLIMATE_CHECKS = (0, 0)
+        self.conf(climate_control=True)
+        await super().asyncSetUp()
+        await self.dm.cycle(0)
+
+    async def asyncTearDown(self):
+        for t in list(self.dm._command_tasks):
+            t.cancel()
+        await super().asyncTearDown()
+
+    async def post(self, body):
+        return (await self.req("POST", "/climate", json.dumps(body), H))[0]
+
+    async def done(self):
+        for _ in range(200):
+            if (self.data(self.dm)["command"] or {}).get("state") != "pending" and not self.dm._command_tasks:
+                return self.data(self.dm)["command"]
+            await asyncio.sleep(0.01)
+        self.fail("délai dépassé")
+
+    async def test_start_then_stop(self):
+        FakeApi.values["get_climate"] = ClimatizationInfo(running_status=ClimatizationRunningStatus.ACTIVE, time_remaining=30)
+        self.assertEqual(await self.post(self.START), 202)
+        self.assertEqual((await self.done())["state"], "ok")
+        self.assertTrue(self.data(self.dm)["climate"]["active"])
+        self.assertEqual(await self.post({"action": "stop"}), 429)  # trop tôt
+        self.dm._last_command = float("-inf")
+        self.assertEqual(await self.post({"action": "stop"}), 202)
+        await self.done()
+        self.assertEqual(FakeApi.commands, [("start", {"temperature": 21.0}), ("stop", {})])
+        self.assertNotIn('"command"', self.d.DATA_FILE.read_text())
+
+    async def test_disabled_by_default(self):
+        self.conf()
+        self.assertEqual(await self.post(self.START), 403)
+        self.assertFalse(self.data(self.d.Daemon())["climate_control"])
+        self.assertEqual(FakeApi.commands, [])
+
+    async def test_setting_is_live_without_reconnecting(self):
+        for value in (False, True):
+            await self.req("POST", "/config", json.dumps({"climate_control": value}), H)
+            self.assertIs(self.data(self.dm)["climate_control"], value)
+        self.assertFalse(self.dm.new_config)
+
+    async def test_bad_requests(self):
+        for bad in ({}, {"action": "unlock"}, {"action": "start"}, *({"action": "start", "temperature": t}
+                    for t in (15, 29, "21", True, None, float("nan")))):
+            self.assertEqual(await self.post(bad), 400, bad)
+        self.assertEqual(FakeApi.commands, [])
+
+    async def test_not_connected(self):
+        await self.dm.session.close()
+        self.assertEqual(await self.post(self.START), 409)
+
+    async def test_results_are_reported_and_never_resent(self):
+        for status, state, word in ((InvocationStatus.DELIVERED, "sent", "pas encore"),
+                                    (InvocationStatus.CAR_OFFLINE, "error", "hors ligne"),
+                                    (InvocationStatus.UNKNOWN_CAR_ERROR, "error", "UNKNOWN_CAR_ERROR"),
+                                    (TimeoutError(), "error", "inconnu"),
+                                    (GRPCError(Status.PERMISSION_DENIED), "error", "PERMISSION_DENIED")):
+            FakeApi.command_status, FakeApi.commands = status, []
+            self.dm._last_command = float("-inf")
+            self.assertEqual(await self.post(self.START), 202)
+            got = await self.done()
+            self.assertEqual(got["state"], state)
+            self.assertIn(word, got["message"])
+            self.assertEqual(len(FakeApi.commands), 1)
+
+    async def test_one_at_a_time_with_reads(self):
+        FakeApi.command_gate = asyncio.Event()
+        await self.post(self.START)
+        while not FakeApi.commands:
+            await asyncio.sleep(0.01)
+        self.dm._last_command = float("-inf")
+        self.assertEqual(await self.post({"action": "stop"}), 429)
+        n = len(FakeApi.calls)
+        read = asyncio.create_task(self.dm.cycle(0))
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(FakeApi.calls), n)
+        FakeApi.command_gate.set()
+        self.assertEqual(await read, (0, 900))
+
+    async def test_late_or_outdated_command_is_dropped(self):
+        for change in ("late", "disabled", "reconnected", "account"):
+            self.conf(climate_control=True)
+            self.dm.new_config = False
+            await self.dm.cycle(0)
+            self.dm._last_command = float("-inf")
+            self.d.COMMAND_WAIT = 0.05 if change == "late" else 5
+            await self.dm._session_lock.acquire()
+            self.assertEqual(await self.post(self.START), 202, change)
+            if change == "late":
+                await asyncio.sleep(0.1)
+            elif change == "disabled":
+                self.conf()
+            elif change == "reconnected":
+                await self.dm.session.close()
+            else:
+                self.dm.config_changed({"username"})
+            self.dm._session_lock.release()
+            got = await self.done()
+            if change == "account":
+                self.assertIsNone(got)
+            else:
+                self.assertIn("Non envoyée", got["message"])
+        self.assertEqual(FakeApi.commands, [])
+
+
+for _name in [n for n in dir(Http) if n.startswith("test_")]:
+    setattr(Climate, _name, None)
+
+
+class CarImages(unittest.TestCase):
+    def test_widget_script_and_images_agree(self):
+        root = Path(__file__).resolve().parent.parent
+        qml = (root / "plasmoid/contents/ui/main.qml").read_text(encoding="utf-8")
+        script = (root / "tools/make_car_images.py").read_text(encoding="utf-8")
+
+        def table(text, start, end):
+            return text.split(start, 1)[1].split(end, 1)[0]
+        colors = dict(re.findall(r'key: "(\w+)".*?swatch: "(#\w+)"', table(qml, "var allColors: [", "\n    ]")))
+        self.assertEqual(colors, dict(re.findall(r'"(\w+)":\s+"(#\w+)"', table(script, "COLORS = {", "\n}"))))
+        palettes = json.loads("{" + table(qml, "var carPalettes: ({", "})") + "}")
+        self.assertEqual(palettes, json.loads("{" + table(script, "PALETTES = {", "\n}").rstrip(",") + "}"))
+        self.assertEqual({c for p in palettes.values() for c in p}, set(colors))
+        self.assertTrue(all("magnesium" in p for p in palettes.values()))  # couleur de repli
+        self.assertEqual({p.name for p in (root / "plasmoid/contents/images/cars").iterdir()},
+                         {f"{m}_{c}.jpg" for m, p in palettes.items() for c in p})
 
 
 class Run(Base):

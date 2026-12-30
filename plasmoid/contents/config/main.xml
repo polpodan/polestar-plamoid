@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name=""/>
+    <group name="Appearance">
+        <!-- "auto" ou "1" à "5" -->
+        <entry name="carModel" type="String"><default>auto</default></entry>
+        <!-- Une des clés de allColors dans main.qml -->
+        <entry name="carColor" type="String"><default>magnesium</default></entry>
+    </group>
+    <group name="Climate">
+        <!-- °C -->
+        <entry name="climateTemp" type="Int"><default>21</default><min>16</min><max>28</max></entry>
+    </group>
+</kcfg>

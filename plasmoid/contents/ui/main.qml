@@ -1,6 +1,6 @@
 /*
- * Polestar Hub — KDE Plasma 6  v2.2
- * - Compatible daemon v2.2 (lecture seule)
+ * Polestar Hub — KDE Plasma 6  v2.3
+ * - Compatible daemon v2.3 (lecture seule, sauf la climatisation si activée)
  * - Affiche le type de charge AC/DC et les données gRPC enrichies
  */
 
@@ -28,6 +28,13 @@ PlasmoidItem {
     readonly property bool hasData: Boolean(carData && carData.battery)
     readonly property bool refreshing: Boolean(carData && carData.refreshing)
 
+    // Climatisation à distance (désactivée par défaut)
+    property bool   confirmClimate: false
+    property string climateError: ""
+    readonly property bool climateControl: Boolean(carData && carData.climate_control)
+    readonly property var  command: (carData && carData.command) || null
+    readonly property bool commandPending: Boolean(command && command.state === "pending")
+
     readonly property string apiBase: "http://127.0.0.1:47268"
 
     // Formulaire settings
@@ -36,9 +43,67 @@ PlasmoidItem {
     property string editVin:   ""
     property string savedVin:  ""
     property bool   editLocation: false
+    property bool   editClimate: false
+
+    // Apparence : enregistrée par le widget, sans passer par le daemon.
+    // Les images images/cars/<modèle>_<couleur>.jpg viennent de tools/make_car_images.py.
+    readonly property var carModels: [
+        { key: "auto", label: "Automatique" },
+        { key: "1", label: "Polestar 1" },
+        { key: "2", label: "Polestar 2" },
+        { key: "3", label: "Polestar 3" },
+        { key: "4", label: "Polestar 4" },
+        { key: "5", label: "Polestar 5" }
+    ]
+    // Noms et teintes officiels de Polestar ; sources dans tools/make_car_images.py
+    readonly property var allColors: [
+        { key: "snow",       label: "Snow (blanc)",           swatch: "#EFEFEF" },
+        { key: "vapour",     label: "Vapour (gris très pâle)", swatch: "#DADCDE" },
+        { key: "magnesium",  label: "Magnesium (argent)",     swatch: "#BFC2C3" },
+        { key: "moon",       label: "Moon (sable foncé)",      swatch: "#7D7064" },
+        { key: "dune",       label: "Dune (sable pâle)",      swatch: "#DAD4CB" },
+        { key: "jupiter",    label: "Jupiter (gris rosé)",    swatch: "#D3C8C9" },
+        { key: "gold",       label: "Gold (or)",              swatch: "#C8A760" },
+        { key: "krypton",    label: "Krypton (gris-vert)",    swatch: "#848C7D" },
+        { key: "electron",   label: "Electron (gris-bleu)",   swatch: "#B1BDC7" },
+        { key: "storm",      label: "Storm (gris)",           swatch: "#6F747A" },
+        { key: "storm_dark", label: "Storm (gris foncé)",     swatch: "#454D51" },
+        { key: "thunder",    label: "Thunder (gris foncé)",   swatch: "#525458" },
+        { key: "osmium",     label: "Osmium (gris foncé)",    swatch: "#464C51" },
+        { key: "midnight",   label: "Midnight (bleu foncé)",  swatch: "#1F3548" },
+        { key: "space",      label: "Space (noir métallisé)", swatch: "#000000" },
+        { key: "void",       label: "Void (noir uni)",        swatch: "#050506" }
+    ]
+    // Couleurs offertes par modèle, toutes années confondues
+    readonly property var carPalettes: ({
+        "1": ["snow", "magnesium", "osmium", "midnight", "space", "gold"],
+        "2": ["snow", "vapour", "magnesium", "moon", "dune", "jupiter", "storm", "thunder", "midnight", "space", "void"],
+        "3": ["snow", "magnesium", "jupiter", "krypton", "storm_dark", "thunder", "midnight", "space"],
+        "4": ["snow", "magnesium", "electron", "gold", "storm", "space"],
+        "5": ["snow", "magnesium", "storm_dark", "space"]
+    })
+    readonly property var carColors: carPalettes[carModel].map(function(k) { return allColors[indexOfKey(allColors, k)] })
+    readonly property string detectedModel: {
+        var m = /^Polestar ([1-5])\b/i.exec((carData && carData.car && carData.car.model) || "")
+        return m ? m[1] : "2"
+    }
+    readonly property string carModel: {
+        var k = Plasmoid.configuration.carModel
+        return k !== "auto" && indexOfKey(carModels, k) >= 0 ? k : detectedModel
+    }
+    readonly property string carColor: {
+        var k = Plasmoid.configuration.carColor
+        // Couleur non offerte pour ce modèle : Magnesium existe pour tous
+        return indexOfKey(carColors, k) >= 0 ? k : "magnesium"
+    }
+    readonly property url carImage: Qt.resolvedUrl("../images/cars/" + carModel + "_" + carColor + ".jpg")
+
+    function indexOfKey(list, key) {
+        return list.findIndex(function(e) { return e.key === key })
+    }
 
     Timer {
-        interval: root.refreshing ? 2000 : 10000; running: true; repeat: true
+        interval: root.refreshing || root.commandPending ? 2000 : 10000; running: true; repeat: true
         triggeredOnStart: true
         onTriggered: loadData()
     }
@@ -92,6 +157,7 @@ PlasmoidItem {
         // Un VIN vidé est envoyé aussi : il redemande l'auto-détection
         if (editVin.trim() !== savedVin) payload.vin = editVin.trim()
         if (editLocation !== Boolean(carData && carData.show_location)) payload.show_location = editLocation
+        if (editClimate !== climateControl) payload.climate_control = editClimate
         if (Object.keys(payload).length === 0) { showSettings = false; return }
         xhr.send(JSON.stringify(payload))
     }
@@ -105,6 +171,26 @@ PlasmoidItem {
             if (xhr.readyState === XMLHttpRequest.DONE) loadData()
         }
         xhr.send()
+    }
+
+    function sendClimate(action) {
+        confirmClimate = false
+        climateError = ""
+        var xhr = new XMLHttpRequest()
+        xhr.open("POST", apiBase + "/climate")
+        xhr.setRequestHeader("Content-Type", "application/json")
+        xhr.setRequestHeader("X-Polestar-Plasmoid", "1")
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE) return
+            if (xhr.status !== 202)
+                climateError = xhr.status === 429 ? "Non envoyée : attendez quelques secondes entre deux commandes."
+                             : xhr.status === 409 ? "Non envoyée : pas encore connecté à la voiture. Réessayez après un rafraîchissement."
+                             : xhr.status === 403 ? "Non envoyée : la climatisation à distance est désactivée."
+                             : "Non envoyée : le daemon ne répond pas correctement."
+            loadData()
+        }
+        xhr.send(JSON.stringify(action === "start"
+                 ? { action: action, temperature: Plasmoid.configuration.climateTemp } : { action: action }))
     }
 
     // ── Icône compacte ────────────────────────────────────────────────────────
@@ -178,6 +264,7 @@ PlasmoidItem {
                             passField.text = ""
                             vinField.text = savedVin
                             editLocation = Boolean(carData && carData.show_location)
+                            editClimate = climateControl
                             saveError = ""
                         }
                         showSettings = !showSettings
@@ -213,6 +300,68 @@ PlasmoidItem {
                     spacing: Kirigami.Units.largeSpacing
 
                     Item { height: Kirigami.Units.mediumSpacing }
+
+                    // ── Apparence (appliquée tout de suite) ────────────────────
+                    PlasmaExtras.Heading { text: "Apparence de la voiture"; level: 4 }
+
+                    Image {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Math.round(width * 0.42)
+                        source: carImage
+                        fillMode: Image.PreserveAspectCrop
+                        smooth: true
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 2
+                        PlasmaComponents.Label { text: "Modèle"; opacity: 0.6 }
+                        PlasmaComponents.ComboBox {
+                            Layout.fillWidth: true
+                            textRole: "label"
+                            model: carModels
+                            currentIndex: Math.max(0, indexOfKey(carModels, Plasmoid.configuration.carModel))
+                            onActivated: function(index) { Plasmoid.configuration.carModel = carModels[index].key }
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: Kirigami.Units.smallSpacing
+                        PlasmaComponents.Label {
+                            text: "Couleur : " + carColors[indexOfKey(carColors, carColor)].label; opacity: 0.6
+                        }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: Kirigami.Units.smallSpacing
+                            Repeater {
+                                model: carColors
+                                delegate: QQC2.AbstractButton {
+                                    id: swatch
+                                    required property var modelData
+                                    width: Kirigami.Units.gridUnit * 1.7; height: width
+                                    checked: carColor === modelData.key
+                                    hoverEnabled: true
+                                    Accessible.name: modelData.label
+                                    PlasmaComponents.ToolTip.text: modelData.label
+                                    PlasmaComponents.ToolTip.visible: hovered
+                                    onClicked: Plasmoid.configuration.carColor = modelData.key
+                                    contentItem: null
+                                    background: Rectangle {
+                                        radius: width / 2
+                                        color: "transparent"
+                                        border.width: swatch.checked || swatch.visualFocus ? 2 : 0
+                                        border.color: Kirigami.Theme.highlightColor
+                                        Rectangle {
+                                            anchors.fill: parent; anchors.margins: 4
+                                            radius: width / 2
+                                            color: swatch.modelData.swatch
+                                            border.width: 1
+                                            border.color: Qt.alpha(Kirigami.Theme.textColor, swatch.hovered ? 0.8 : 0.35)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     PlasmaExtras.Heading { text: "Paramètres API"; level: 4 }
 
@@ -257,6 +406,13 @@ PlasmoidItem {
                         onToggled: editLocation = checked
                     }
 
+                    PlasmaComponents.CheckBox {
+                        Layout.fillWidth: true
+                        text: "Permettre de commander la climatisation"
+                        checked: editClimate
+                        onToggled: editClimate = checked
+                    }
+
                     PlasmaComponents.Button {
                         Layout.fillWidth: true
                         text: "Sauvegarder la configuration"
@@ -287,11 +443,10 @@ PlasmoidItem {
                 Image {
                     id: carImg
                     anchors.fill: parent
-                    source: apiBase + "/car.jpg"
+                    source: carImage
                     fillMode: Image.PreserveAspectCrop
                     smooth: true
                     asynchronous: true
-                    cache: false
                 }
 
                 // Dégradé bas pour fondu
@@ -441,7 +596,7 @@ PlasmoidItem {
 
                     // ── Extérieur & climat ────────────────────────────────────
                     Kirigami.Card {
-                        visible: Boolean(hasData && (carData.exterior || carData.climate))
+                        visible: Boolean(hasData && (carData.exterior || carData.climate || climateControl))
                         Layout.fillWidth: true
                         contentItem: ColumnLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -470,6 +625,61 @@ PlasmoidItem {
                                     label: "📶  Connexion"; value: availabilityText()
                                 }
                             }
+
+                            // ── Climatisation à distance ──────────────────────
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: Kirigami.Units.smallSpacing
+                                visible: climateControl && !confirmClimate
+                                enabled: !commandPending
+                                // Deux boutons : l'état affiché peut dater de plusieurs minutes
+                                PlasmaComponents.Button {
+                                    Layout.fillWidth: true; text: "🌡️ Démarrer…"
+                                    onClicked: { climateError = ""; confirmClimate = true }
+                                }
+                                PlasmaComponents.Button {
+                                    Layout.fillWidth: true; text: "Arrêter"
+                                    onClicked: sendClimate("stop")
+                                }
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: Kirigami.Units.smallSpacing
+                                visible: climateControl && confirmClimate
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    PlasmaComponents.Label { text: "Démarrer la climatisation à"; Layout.fillWidth: true }
+                                    PlasmaComponents.SpinBox {
+                                        from: 16; to: 28
+                                        value: Plasmoid.configuration.climateTemp
+                                        textFromValue: function(v) { return v + " °C" }
+                                        valueFromText: function(t) { return parseInt(t) || 21 }
+                                        onValueModified: Plasmoid.configuration.climateTemp = value
+                                    }
+                                }
+                                PlasmaComponents.Label {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; opacity: 0.6
+                                    visible: Boolean(hasData && carData.battery.charger_connected !== "CONNECTED")
+                                    text: "La voiture n'est pas branchée : la batterie sera utilisée."
+                                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: Kirigami.Units.smallSpacing
+                                    PlasmaComponents.Button {
+                                        Layout.fillWidth: true; text: "Confirmer"; enabled: !commandPending
+                                        onClicked: sendClimate("start")
+                                    }
+                                    PlasmaComponents.Button {
+                                        Layout.fillWidth: true; text: "Annuler"
+                                        onClicked: confirmClimate = false
+                                    }
+                                }
+                            }
+                            PlasmaComponents.Label {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                visible: climateControl && text !== ""
+                                text: climateError !== "" ? "⚠️ " + climateError : commandText()
+                                font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                            }
+
                             PlasmaComponents.Button {
                                 Layout.fillWidth: true
                                 visible: Boolean(hasData && carData.show_location && carData.location)
@@ -614,7 +824,8 @@ PlasmoidItem {
                             }
                             PlasmaComponents.Label {
                                 Layout.fillWidth: true
-                                text: "❄️ Climatisation : utilisez l'app Polestar (Android/iOS)\nou la minuterie intégrée dans la voiture."
+                                visible: !climateControl
+                                text: "❄️ Climatisation : activez la commande dans les réglages, ou utilisez l'app Polestar."
                                 opacity: 0.6; wrapMode: Text.WordWrap
                                 font.pixelSize: Kirigami.Theme.smallFont.pixelSize
                             }
@@ -697,6 +908,12 @@ PlasmoidItem {
                 found.push(names[prefix ? k.slice(prefix.length) : k] || k)
         })
         return found.length ? "⚠️ Ouvert : " + found.join(", ") : "\u2705 Fermé"
+    }
+    // Résultat de la dernière commande, pendant 10 minutes
+    function commandText() {
+        if (!command || Date.now() - new Date(command.at).getTime() > 600000) return ""
+        var icon = { pending: "⏳ ", ok: "\u2705 ", sent: "📨 ", error: "⚠️ " }[command.state] || ""
+        return icon + (command.action === "start" ? "Démarrage : " : "Arrêt : ") + command.message
     }
     function climateText() {
         if (!hasData || !carData.climate || !carData.climate.status) return "--"
