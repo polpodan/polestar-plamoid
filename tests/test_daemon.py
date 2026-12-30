@@ -22,7 +22,7 @@ from grpclib.const import Status
 from grpclib.exceptions import GRPCError, StreamTerminatedError
 from polestar_api.exceptions import ApiError, AuthError, MfaRequiredError
 from polestar_api.models.battery import Battery, ChargerConnectionStatus, ChargingStatus
-from polestar_api.models.common import Timestamp
+from polestar_api.models.common import ChronosStatus, Timestamp
 from polestar_api.models.exterior import (CentralLockStatus, DoorsStatus, DoorStatus, ExteriorStatus, LockStatus,
                                           OpenStatus, TailgateStatus)
 from polestar_api.models.climate import ClimatizationInfo, ClimatizationRunningStatus
@@ -36,7 +36,7 @@ LAT = 46.812345
 
 
 class FakeCar:
-    """N'accepte que les lectures et la climatisation : toute autre méthode fait échouer le test."""
+    """N'accepte que les lectures, les commandes offertes : toute autre méthode fait échouer le test."""
 
     def __init__(self, vin):
         self.vin, self.model_name, self.model_year = vin, "Polestar 2", 2023
@@ -46,6 +46,16 @@ class FakeCar:
 
     async def stop_climate(self):
         return await self._command("stop", {})
+
+    async def lock(self):
+        return await self._command("lock", {})
+
+    async def unlock(self):
+        return await self._command("unlock", {})
+
+    async def set_target_soc(self, level):
+        await self._command("limit", {"level": level})
+        return NS(response_status=NS(status_code=FakeApi.command_status))
 
     async def _command(self, action, kw):
         FakeApi.commands.append((action, kw))
@@ -269,7 +279,7 @@ class Http(Base):
     async def asyncSetUp(self):
         self.dm = self.d.Daemon()
         self.srv = self.d.start_http_server(self.dm.state, self.dm.request_refresh, self.dm.config_changed,
-                                            self.dm.request_climate)
+                                            self.dm.request_command)
         self.port = self.srv.server_address[1]
 
     async def asyncTearDown(self):
@@ -297,6 +307,9 @@ class Http(Base):
             ("POST", "/config", {**H, "Host": "site.example"}),
             ("POST", "/refresh", {}),
             ("POST", "/climate", {}),
+            ("POST", "/lock", {}),
+            ("POST", "/charge", {}),
+            ("POST", "/lock", {**H, "Origin": "https://site.example"}),
             ("POST", "/climate", {**H, "Origin": "https://site.example"}),
         ):
             code, hdr, _ = await self.req(method, path, body if method == "POST" else None, h)
@@ -323,7 +336,8 @@ class Http(Base):
         self.assertEqual(self.d.read_config(), {"username": "a@b.c", "password": pw, "vin": None})
         self.assertEqual(stat.S_IMODE(self.d.CONFIG_FILE.stat().st_mode), 0o600)
         self.assertTrue(self.dm.new_config)
-        for bad in ("[]", "{", json.dumps({"username": 5}), '{"show_location": 1}', '{"climate_control": 1}', "x" * 9000):
+        for bad in ("[]", "{", json.dumps({"username": 5}), '{"show_location": 1}', '{"climate_control": 1}',
+                    '{"lock_control": "oui"}', "x" * 9000):
             self.assertEqual((await self.req("POST", "/config", bad, H))[0], 400)
 
 
@@ -332,7 +346,7 @@ class Climate(Http):
     START = {"action": "start", "temperature": 21}
 
     async def asyncSetUp(self):
-        self.d.CLIMATE_CHECKS = (0, 0)
+        self.d.STATE_CHECKS = (0, 0)
         self.conf(climate_control=True)
         await super().asyncSetUp()
         await self.dm.cycle(0)
@@ -342,8 +356,8 @@ class Climate(Http):
             t.cancel()
         await super().asyncTearDown()
 
-    async def post(self, body):
-        return (await self.req("POST", "/climate", json.dumps(body), H))[0]
+    async def post(self, body, path="/climate"):
+        return (await self.req("POST", path, json.dumps(body), H))[0]
 
     async def done(self):
         for _ in range(200):
@@ -377,7 +391,7 @@ class Climate(Http):
         self.assertFalse(self.dm.new_config)
 
     async def test_bad_requests(self):
-        for bad in ({}, {"action": "unlock"}, {"action": "start"}, *({"action": "start", "temperature": t}
+        for bad in ({}, {"action": "unlock"}, {"action": "start"}, {"action": ["stop"]}, *({"action": "start", "temperature": t}
                     for t in (15, 29, "21", True, None, float("nan")))):
             self.assertEqual(await self.post(bad), 400, bad)
         self.assertEqual(FakeApi.commands, [])
@@ -440,8 +454,111 @@ class Climate(Http):
         self.assertEqual(FakeApi.commands, [])
 
 
-for _name in [n for n in dir(Http) if n.startswith("test_")]:
-    setattr(Climate, _name, None)
+class Lock(Climate):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.conf(lock_control=True)
+
+    async def press(self, action):
+        self.dm._last_command = float("-inf")
+        return await self.post({"action": action}, "/lock")
+
+    @staticmethod
+    def car_is(status):
+        FakeApi.values["get_exterior"] = ExteriorStatus(central_lock=CentralLockStatus(lock_status=status))
+
+    async def test_lock_then_unlock(self):
+        for action, status in (("lock", LockStatus.LOCKED), ("unlock", LockStatus.UNLOCKED)):
+            self.car_is(status)
+            self.assertEqual(await self.press(action), 202)
+            self.assertEqual((await self.done())["state"], "ok")
+            self.assertEqual(self.data(self.dm)["exterior"]["lock"], status.name)
+        self.assertEqual(FakeApi.commands, [("lock", {}), ("unlock", {})])
+
+    async def test_each_control_has_its_own_setting(self):
+        self.assertEqual(await self.post(self.START), 403)
+        self.conf(climate_control=True)
+        for action in ("lock", "unlock"):
+            self.assertEqual(await self.press(action), 403)
+        self.assertFalse(self.data(self.d.Daemon())["lock_control"])
+        self.assertEqual(FakeApi.commands, [])
+
+    async def test_bad_lock_requests(self):
+        for bad in ({}, {"action": "start", "temperature": 21}, {"action": "trunk"}, {"action": True}):
+            self.assertEqual(await self.post(bad, "/lock"), 400, bad)
+        self.assertEqual(FakeApi.commands, [])
+
+    async def test_state_replaces_a_missing_confirmation(self):
+        FakeApi.command_status = InvocationStatus.SENT
+        await self.press("unlock")  # déjà déverrouillée : l'état ne prouve rien
+        self.assertEqual((await self.done())["state"], "sent")
+        await self.press("lock")    # l'état ne change pas
+        self.assertEqual((await self.done())["state"], "sent")
+        self.car_is(LockStatus.LOCKED)
+        await self.press("lock")
+        self.assertEqual((await self.done())["state"], "ok")
+
+    async def test_refusal_and_disabled_while_waiting(self):
+        FakeApi.command_status = InvocationStatus.INVOCATION_SPECIFIC_ERROR
+        await self.press("lock")
+        self.assertIn("coffre", (await self.done())["message"])
+        FakeApi.commands = []
+        await self.dm._session_lock.acquire()
+        self.assertEqual(await self.press("unlock"), 202)
+        self.conf()
+        self.dm._session_lock.release()
+        self.assertIn("Non envoyée", (await self.done())["message"])
+        self.assertEqual(FakeApi.commands, [])
+
+
+class Charge(Climate):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.conf(charge_control=True)
+        FakeApi.command_status = ChronosStatus.SENT
+
+    async def limit(self, level):
+        self.dm._last_command = float("-inf")
+        return await self.post({"action": "limit", "level": level}, "/charge")
+
+    async def test_limit_is_sent_once_and_read_back(self):
+        FakeApi.values["get_target_soc"] = NS(target_level=80)
+        self.assertEqual(await self.limit(80), 202)
+        got = await self.done()
+        self.assertEqual((got["state"], got["value"]), ("ok", 80))
+        battery = self.data(self.dm)["battery"]
+        self.assertEqual((battery["charge_limit_pct"], battery["level_pct"], battery["amp_limit_a"]), (80, 80.0, 48))
+        self.assertEqual(FakeApi.commands, [("limit", {"level": 80})])
+
+    async def test_unchanged_limit_is_not_confirmed(self):
+        for reading in (NS(target_level=90), NS(target_level=0), None):
+            FakeApi.values["get_target_soc"] = reading
+            await self.limit(70)
+            self.assertEqual((await self.done())["state"], "sent")
+            self.assertEqual(self.data(self.dm)["battery"]["charge_limit_pct"], 90)
+
+    async def test_statuses(self):
+        for status, state, word in ((ChronosStatus.SYNCED, "ok", "Confirmée"), (ChronosStatus.CAR_OFFLINE, "error", "hors ligne"),
+                                    (ChronosStatus.REPLACED, "error", "Remplacée"), (99, "error", "UNKNOWN_ERROR")):
+            FakeApi.command_status = status
+            await self.limit(70)
+            got = await self.done()
+            self.assertEqual(got["state"], state)
+            self.assertIn(word, got["message"])
+
+    async def test_bad_limits_and_setting(self):
+        for bad in (None, 0, 45, 82, 105, 80.0, "80", True):
+            self.assertEqual(await self.limit(bad), 400, bad)
+        self.conf(climate_control=True, lock_control=True)
+        self.assertEqual(await self.limit(80), 403)
+        self.assertFalse(self.data(self.d.Daemon())["charge_control"])
+        self.assertEqual(FakeApi.commands, [])
+
+
+for _child, _parent in ((Lock, Climate), (Charge, Climate), (Climate, Http)):
+    for _name in [n for n in dir(_parent) if n.startswith("test_")]:
+        if _name not in vars(_child):
+            setattr(_child, _name, None)
 
 
 class CarImages(unittest.TestCase):
@@ -459,7 +576,7 @@ class CarImages(unittest.TestCase):
         self.assertEqual({c for p in palettes.values() for c in p}, set(colors))
         self.assertTrue(all("magnesium" in p for p in palettes.values()))  # couleur de repli
         self.assertEqual({p.name for p in (root / "plasmoid/contents/images/cars").iterdir()},
-                         {f"{m}_{c}.jpg" for m, p in palettes.items() for c in p})
+                         {f"{m}_{c}.png" for m, p in palettes.items() for c in p})
 
 
 class Run(Base):

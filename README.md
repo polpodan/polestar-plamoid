@@ -2,17 +2,19 @@
 
 Un plasmoid élégant pour KDE Plasma 6 permettant de suivre l'état de votre Polestar en temps réel.
 
-![Interface](plasmoid/contents/images/polestar_car.jpg)
+![Polestar 2 vue de dessus](plasmoid/contents/images/cars/2_midnight.png)
 
 ## ✨ Fonctionnalités
 - **Batterie** : Pourcentage, autonomie restante et estimation à 100%.
 - **Recharge** : État de connexion, puissance de charge (kW) et temps restant.
 - **Voiture** : Verrouillage, portes, fenêtres, coffre, climatisation, température extérieure et connexion.
 - **Climatisation à distance** : Démarrage (température au choix) et arrêt. Désactivée par défaut (réglages du widget).
+- **Verrouillage à distance** : Verrouiller et déverrouiller (avec confirmation). Désactivé par défaut (réglages du widget).
+- **Limite de charge** : De 50 à 100%, par pas de 5%. Désactivée par défaut (réglages du widget).
 - **Position** : Bouton vers OpenStreetMap. Désactivée par défaut (réglages du widget), jamais écrite sur le disque.
 - **Odomètre** : Kilométrage total, trajets automatique et manuel.
 - **Santé** : Entretien, liquides, batterie 12 V, feux et version logicielle.
-- **Apparence** : Modèle (Polestar 1 à 5, ou automatique) et couleur officielle de la voiture affichée, au choix dans les réglages du widget.
+- **Apparence** : Vue inspirée de l'app Polestar (fond noir, tuiles, voiture vue de dessus). Modèle (Polestar 1 à 5, ou automatique) et couleur officielle de la voiture affichée, au choix dans les réglages du widget.
 - **Auto-détection** : Trouve automatiquement votre véhicule (VIN) à partir de vos identifiants.
 
 ## 🚀 Installation
@@ -39,8 +41,7 @@ Le script s'occupera de créer l'environnement virtuel, d'installer les dépenda
 - **Redémarrer** : `systemctl --user restart polestar-plasmoid`
 - **Mettre à jour** : relancez `./install.sh`, puis reconnectez-vous à la session pour recharger le widget.
 - **Tests** (hors ligne) : `~/.local/share/polestar-plasmoid/venv/bin/python3 -m unittest discover tests`
-- **Images** : `python3 tools/make_car_images.py` les régénère (numpy, Pillow, rsvg-convert). La Polestar 2 est une photo
-  recolorée ; les autres modèles sont des illustrations. Les noms et teintes
+- **Images** : `python3 tools/make_car_images.py` les régénère (rsvg-convert). Ce sont des illustrations originales. Les noms et teintes
   viennent de Polestar (sources dans le script) ; le rendu d'une peinture métallisée reste approximatif.
 
 Depuis la version 2.1, les logs vont seulement dans journald. L'ancien fichier
@@ -49,8 +50,9 @@ Depuis la version 2.1, les logs vont seulement dans journald. L'ancien fichier
 ## ⏱️ Fréquence et limites
 - Lecture toutes les 15 minutes, et au plus une fois par minute avec le bouton Rafraîchir. Des lectures
   trop fréquentes auraient fait bloquer des comptes environ 48 h, même dans l'application officielle.
-- Le widget est en lecture seule, sauf la climatisation si vous l'activez. Aucune autre commande n'est possible.
-  Une fois activée, tout programme lancé dans votre session peut aussi la commander par le daemon.
+- Le widget est en lecture seule, sauf la climatisation, le verrouillage et la limite de charge si vous les activez. Aucune autre commande n'est possible.
+  Une fois une commande activée, toute personne ou tout programme qui a accès à votre session ouverte peut s'en servir,
+  y compris pour déverrouiller la voiture.
 - La climatisation utilise la batterie si la voiture n'est pas branchée.
 - L'API est non officielle et peut changer sans préavis. La pression des pneus n'est pas offerte sur la Polestar 2.
 

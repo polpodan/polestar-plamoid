@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Polestar KDE Plasmoid Daemon v2.3
-- Lecture seule, sauf la climatisation si l'utilisateur l'active (« climate_control »,
-  désactivé par défaut) ; aucune autre commande n'est envoyée à la voiture
+Polestar KDE Plasmoid Daemon v2.4
+- Lecture seule, sauf la climatisation (« climate_control »), le verrouillage (« lock_control »)
+  et la limite de charge (« charge_control ») si l'utilisateur les active ; tout est désactivé par défaut
 - Bibliothèque unofficial-polestar-api (mêmes services que l'application mobile)
 - Une seule session gardée ouverte ; le jeton reste en mémoire
 - Position de la voiture : désactivée par défaut, jamais écrite sur le disque
@@ -11,6 +11,8 @@ Polestar KDE Plasmoid Daemon v2.3
     POST /refresh  interroge Polestar maintenant
     POST /config   change les réglages
     POST /climate  démarre ou arrête la climatisation (si activé)
+    POST /lock     verrouille ou déverrouille les portières (si activé)
+    POST /charge   change la limite de charge (si activé)
   Les POST exigent l'en-tête X-Polestar-Plasmoid : un site web ne peut pas l'envoyer
   sans une autorisation CORS, que ce serveur n'accorde jamais.
 """
@@ -46,8 +48,18 @@ CALL_TIMEOUT       = 20
 MIN_COMMAND_DELAY  = 15    # délai minimal entre deux commandes
 COMMAND_WAIT       = 60    # au-delà, une commande en attente est abandonnée plutôt qu'envoyée en retard
 COMMAND_TIMEOUT    = 60
-CLIMATE_CHECKS     = (5, 20)  # relectures de l'état après une commande
+STATE_CHECKS       = (5, 20)  # relectures de l'état après une commande
 CLIMATE_TEMP       = (16, 28)  # °C
+CHARGE_LIMITS      = range(50, 101, 5)  # %
+# action : (réglage qui l'autorise, lecture qui montre son effet)
+COMMANDS = {
+    "start":  ("climate_control", "climate"),
+    "stop":   ("climate_control", "climate"),
+    "lock":   ("lock_control", "exterior"),
+    "unlock": ("lock_control", "exterior"),
+    "limit":  ("charge_control", "target_soc"),
+}
+CONTROLS = ("climate_control", "lock_control", "charge_control")
 LOGIN_TIMEOUT      = 90
 MAX_BODY           = 8192
 CLIENT_HEADER      = "X-Polestar-Plasmoid"
@@ -125,7 +137,7 @@ def update_config(changes: dict) -> set[str]:
                 clean[key] = clean_vin(value)
             elif value:
                 clean[key] = value
-    for key in ("show_location", "climate_control"):
+    for key in ("show_location", *CONTROLS):
         if key in changes:
             if not isinstance(changes[key], bool):
                 raise ValueError(f"{key} doit être un booléen")
@@ -143,9 +155,9 @@ def update_config(changes: dict) -> set[str]:
     return changed
 
 
-def climate_allowed() -> bool:
+def allowed(control: str) -> bool:
     try:
-        return (read_config() or {}).get("climate_control") is True
+        return (read_config() or {}).get(control) is True
     except (OSError, ValueError):
         return False
 
@@ -158,7 +170,7 @@ class State:
         self._lock = threading.Lock()
         self._payload = {"status": "connecting", "refreshing": False}
         # Jamais écrits dans data.json
-        self._live = {"climate_control": climate_allowed(), "command": None}
+        self._live = {**{c: allowed(c) for c in CONTROLS}, "command": None}
         with contextlib.suppress(OSError, ValueError):
             old = json.loads(DATA_FILE.read_text(encoding="utf-8"))
             if isinstance(old, dict) and old.get("schema") == SCHEMA and old.get("battery"):
@@ -192,19 +204,25 @@ class State:
             self._payload.update(status="error", error=message, refreshing=False, last_attempt=now_iso())
             self._save()
 
-    def climate_control(self, value: bool):
+    def control(self, name: str, value: bool):
         with self._lock:
-            self._live["climate_control"] = value
+            self._live[name] = value
 
-    def command(self, action: str, state: str, message: str):
+    def command(self, action: str, state: str, message: str, value: float | None = None):
         """state : pending, ok (confirmée), sent (sans confirmation) ou error."""
         with self._lock:
-            self._live["command"] = {"action": action, "state": state, "message": message, "at": now_iso()}
+            self._live["command"] = {"action": action, "state": state, "message": message,
+                                     "value": value, "at": now_iso()}
 
-    def climate(self, climate: dict):
+    def part(self, what: str) -> dict | None:
+        with self._lock:
+            return self._payload.get(PARTS.get(what, what))
+
+    def update_part(self, what: str, value: dict):
         with self._lock:
             if self._payload.get("battery"):
-                self._payload["climate"] = climate
+                key = PARTS.get(what, what)
+                self._payload[key] = {**(self._payload.get(key) or {}), **value}
 
     def drop_location(self):
         with self._lock:
@@ -315,6 +333,16 @@ def build_climate(c) -> dict | None:
     }
 
 
+def build_limit(target_soc) -> dict | None:
+    level = getattr(target_soc, "target_level", 0)  # 0 = non fourni
+    return {"charge_limit_pct": level} if level else None
+
+
+# Lectures refaites après une commande, et leur place dans /data si elle diffère
+BUILDERS = {"climate": build_climate, "exterior": build_exterior, "target_soc": build_limit}
+PARTS = {"target_soc": "battery"}
+
+
 def build_software(mycars, info) -> dict | None:
     details = getattr(mycars, "details", None)
     installed = getattr(details, "installed_software_version", None) or None
@@ -370,8 +398,8 @@ def build_data(car, got: dict, username: str, show_location: bool) -> dict:
 
 
 # ─── Serveur HTTP local ───────────────────────────────────────────────────────
-def start_http_server(state: State, request_refresh, config_changed, request_climate) -> ThreadingHTTPServer:
-    """request_refresh() -> bool, config_changed(clés) et request_climate(action, °C) -> code HTTP
+def start_http_server(state: State, request_refresh, config_changed, request_command) -> ThreadingHTTPServer:
+    """request_refresh() -> bool, config_changed(clés) et request_command(action, °C ou %) -> code HTTP
     sont appelés depuis le thread HTTP."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -406,7 +434,11 @@ def start_http_server(state: State, request_refresh, config_changed, request_cli
             elif self.path == "/config":
                 self._config()
             elif self.path == "/climate":
-                self._climate()
+                self._command("start", "stop")
+            elif self.path == "/lock":
+                self._command("lock", "unlock")
+            elif self.path == "/charge":
+                self._command("limit")
             else:
                 self._json(404, {"status": "not found"})
 
@@ -419,19 +451,24 @@ def start_http_server(state: State, request_refresh, config_changed, request_cli
                 raise ValueError("objet JSON attendu")
             return body
 
-        def _climate(self):
+        def _command(self, *actions):
             try:
                 body = self._body()
-                action, temp = body.get("action"), body.get("temperature")
-                if action not in ("start", "stop"):
+                action, value = body.get("action"), None
+                if action not in actions:
                     raise ValueError("action inconnue")
-                if action == "start" and (type(temp) not in (int, float)
-                                          or not CLIMATE_TEMP[0] <= temp <= CLIMATE_TEMP[1]):
-                    raise ValueError("température invalide")
+                if action == "start":
+                    value = body.get("temperature")
+                    if type(value) not in (int, float) or not CLIMATE_TEMP[0] <= value <= CLIMATE_TEMP[1]:
+                        raise ValueError("température invalide")
+                elif action == "limit":
+                    value = body.get("level")
+                    if type(value) is not int or value not in CHARGE_LIMITS:
+                        raise ValueError("limite invalide")
             except ValueError as e:
                 self._json(400, {"status": "error", "error": str(e)})
                 return
-            code = request_climate(action, temp)
+            code = request_command(action, value)
             self._json(code, {"status": "ok" if code == 202 else "refused"})
 
         def _config(self):
@@ -474,8 +511,8 @@ class NoVehicle(Exception):
 class Session:
     """Garde une connexion ouverte d'un cycle à l'autre et la ferme proprement.
 
-    Seules les méthodes get_* de la voiture sont appelées, plus start_climate et
-    stop_climate par climate(), à la demande de l'utilisateur.
+    Seules les méthodes get_* de la voiture sont appelées, plus celles de command(),
+    à la demande de l'utilisateur.
     """
 
     FAST = ("exterior", "odometer", "climate", "availability", "health", "target_soc", "weather")
@@ -512,13 +549,26 @@ class Session:
             self._slow_at = time.monotonic()
         return build_data(self.car, {**self._slow, **got, "battery": battery}, conf["username"], show_location)
 
-    async def climate(self, action: str, temperature: float | None) -> str:
+    async def command(self, action: str, value: float | None) -> str:
         """Envoie la commande une fois et retourne le nom du dernier état reçu."""
         async with asyncio.timeout(COMMAND_TIMEOUT):
             if action == "start":
-                result = await self.car.start_climate(temperature=float(temperature))
-            else:
+                result = await self.car.start_climate(temperature=float(value))
+            elif action == "stop":
                 result = await self.car.stop_climate()
+            elif action == "lock":
+                result = await self.car.lock()
+            elif action == "unlock":
+                result = await self.car.unlock()
+            elif action == "limit":
+                from polestar_api.models.common import ChronosStatus
+                result = await self.car.set_target_soc(value)
+                try:
+                    return ChronosStatus(result.response_status.status_code).name
+                except ValueError:
+                    return "UNKNOWN_ERROR"
+            else:
+                raise ValueError(f"action inconnue : {action}")
         return getattr(getattr(result.response, "status", None), "name", "UNKNOWN_ERROR")
 
     async def _connect(self, conf: dict):
@@ -604,17 +654,31 @@ COMMAND_ERRORS = {
     "RESPONSE_TIMEOUT": "La voiture n'a pas répondu à temps : vérifiez son état dans l'app Polestar.",
     "NOT_ALLOWED_PRIVACY_ENABLED": "Refusée : le mode confidentialité de la voiture est activé.",
     "NOT_ALLOWED_WRONG_USAGE_MODE": "Refusée : la voiture est en cours d'utilisation.",
+    "REPLACED": "Remplacée par une autre demande.",
     "NOT_ALLOWED_CONFLICTING_INVOCATION": "Refusée : une autre commande est en cours.",
 }
 
 
-def command_result(status: str) -> tuple[str, str]:
+def command_result(status: str, action: str) -> tuple[str, str]:
     """(état, message) pour le widget."""
-    if status == "SUCCESS":
+    if status in ("SUCCESS", "SYNCED"):
         return "ok", "Confirmée par la voiture."
     if status in ("SENT", "DELIVERED"):
         return "sent", "Envoyée, mais la voiture n'a pas encore confirmé."
+    if status == "INVOCATION_SPECIFIC_ERROR" and action == "lock":
+        return "error", "La voiture a refusé : vérifiez que les portières et le coffre sont fermés."
     return "error", COMMAND_ERRORS.get(status, f"La voiture a refusé la commande ({status}).")
+
+
+def effect_seen(action: str, value: float | None, part: dict | None) -> bool:
+    """La lecture correspond-elle à l'état demandé ?"""
+    if not part:
+        return False
+    if action in ("start", "stop"):
+        return part["active"] == (action == "start")
+    if action == "limit":
+        return part.get("charge_limit_pct") == value
+    return part["lock"] == ("LOCKED" if action == "lock" else "UNLOCKED")
 
 
 def backoff_delay(kind: str, failures: int) -> int:
@@ -650,9 +714,9 @@ class Daemon:
         self.loop.call_soon_threadsafe(self.wake.set)
         return True
 
-    def request_climate(self, action: str, temperature: float | None) -> int:
+    def request_command(self, action: str, value: float | None = None) -> int:
         """Code HTTP : 202 acceptée, 403 désactivée, 409 pas connecté, 429 trop tôt."""
-        if not climate_allowed():
+        if not allowed(COMMANDS[action][0]):
             return 403
         car = self.session.car
         if car is None or self.new_config:
@@ -662,58 +726,65 @@ class Daemon:
                 return 429
             self._command_busy = True
             self._last_command = time.monotonic()
-        self.state.command(action, "pending", "Envoi à la voiture…")
-        self.loop.call_soon_threadsafe(self._spawn_command, car, action, temperature)
+        self.state.command(action, "pending", "Envoi à la voiture…", value)
+        self.loop.call_soon_threadsafe(self._spawn_command, car, action, value)
         return 202
 
-    def _spawn_command(self, car, action, temperature):
-        task = asyncio.create_task(self._command(car, action, temperature))
+    def _spawn_command(self, car, action, value):
+        task = asyncio.create_task(self._command(car, action, value))
         self._command_tasks.add(task)
         task.add_done_callback(self._command_tasks.discard)
 
     def _same_car(self, car) -> bool:
         return self.session.car is car and not self.new_config
 
-    async def _command(self, car, action: str, temperature: float | None):
+    async def _command(self, car, action: str, value: float | None):
+        what = COMMANDS[action][1]
+        stamp = self._last_command
+        already = effect_seen(action, value, self.state.part(what))
         try:
-            state, message = await self._send(car, action, temperature)
+            state, message = await self._send(car, action, value)
         finally:
             self._command_busy = False
         if self.new_config:
             return  # compte changé : ce résultat ne concerne plus la voiture affichée
-        log.info(f"Climatisation ({action}) : {state} — {message}")
-        self.state.command(action, state, message)
+        log.info(f"Commande {action} : {state} — {message}")
+        self.state.command(action, state, message, value)
         if state == "error":
             return
-        for delay in CLIMATE_CHECKS:
+        for delay in STATE_CHECKS:
             await asyncio.sleep(delay)
             async with self._session_lock:
                 if not self._same_car(car):
                     return
                 try:
                     async with asyncio.timeout(CALL_TIMEOUT):
-                        climate = build_climate(await car.get_climate())
+                        part = BUILDERS[what](await getattr(car, f"get_{what}")())
                 except Exception as e:
-                    log.warning(f"climate: relecture impossible ({e!r})")
+                    log.warning(f"{what}: relecture impossible ({e!r})")
                     return
-            if climate:
-                self.state.climate(climate)
-                if climate["active"] == (action == "start"):
-                    return
+            if part:
+                self.state.update_part(what, part)
+            if effect_seen(action, value, part):
+                # Le serveur ferme parfois la connexion avant la confirmation : l'état qui
+                # vient de changer en tient lieu, sauf si une autre commande a suivi.
+                if state == "sent" and not already and self._last_command == stamp:
+                    self.state.command(action, "ok", "Confirmée par l'état de la voiture.", value)
+                return
 
-    async def _send(self, car, action, temperature) -> tuple[str, str]:
+    async def _send(self, car, action, value) -> tuple[str, str]:
         try:
             await asyncio.wait_for(self._session_lock.acquire(), COMMAND_WAIT)
         except TimeoutError:
             return "error", "Non envoyée : la connexion à Polestar est occupée. Réessayez."
         try:
             # La voiture, la connexion ou l'autorisation ont pu changer pendant l'attente.
-            if not self._same_car(car) or not climate_allowed():
+            if not self._same_car(car) or not allowed(COMMANDS[action][0]):
                 return "error", "Non envoyée : la connexion ou les réglages ont changé. Réessayez."
-            return command_result(await self.session.climate(action, temperature))
+            return command_result(await self.session.command(action, value), action)
         except Exception as e:
             kind, message = classify(e)
-            log.error(f"Climatisation ({action}) : {e!r}")
+            log.error(f"Commande {action} : {e!r}")
             if kind == "network":
                 message = "Résultat inconnu (réseau) : vérifiez l'état dans l'app Polestar."
             return "error", message
@@ -721,8 +792,8 @@ class Daemon:
             self._session_lock.release()
 
     def config_changed(self, keys: set[str]):
-        if "climate_control" in keys:
-            self.state.climate_control(climate_allowed())
+        for control in keys & set(CONTROLS):
+            self.state.control(control, allowed(control))
         if keys & {"username", "password", "vin"}:
             self.new_config = True  # avant forget() : un cycle en cours ne doit plus publier
             self.state.forget()
@@ -780,8 +851,8 @@ class Daemon:
     async def run(self):
         for sig in (signal.SIGTERM, signal.SIGINT):
             self.loop.add_signal_handler(sig, self.stop)
-        server = start_http_server(self.state, self.request_refresh, self.config_changed, self.request_climate)
-        log.info("Daemon Polestar v2.3 démarré.")
+        server = start_http_server(self.state, self.request_refresh, self.config_changed, self.request_command)
+        log.info("Daemon Polestar v2.4 démarré.")
         failures = 0
         try:
             while not self.stopping.is_set():
